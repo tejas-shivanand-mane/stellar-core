@@ -57,7 +57,8 @@ OverlayManagerImpl::initializeNormalPath()
             "simple_commit=round_only rotation=true native_pipeline={}",
             normalPathName(), mNormalMembers.size(), mNormalQuorum,
             SIMPLE_IT_MODE && SIMPLE_IT_OPTIMISTIC, FORGET_IT_MODE || ITHS_MODE,
-            (FORGET_IT_MODE || ITHS_MODE) ? "full_values" : "digest_votes",
+            FORGET_IT_MODE ? "exact_values_with_peer_references"
+                           : ITHS_MODE ? "full_values" : "digest_votes",
             !(FORGET_IT_MODE || ITHS_MODE));
     }
 }

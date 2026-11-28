@@ -23,38 +23,167 @@ forgetNow()
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-}
 
-void
-OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
+// Version 1 still carries a complete native message. Version 2 may replace
+// the value in a healthy vote with one of these link-local references.
+enum class VoteEncoding : unsigned
 {
-    ForgetITPacket packet;
-    packet.wireVersion = 1;
-    packet.kind = msg.kind;
-    packet.view = msg.view;
-    packet.valueKind = msg.value.tag;
-    packet.value = msg.value.data;
-    packet.guardKind = msg.guard.tag;
-    packet.guard = msg.guard.data;
-    auto bytes = xdr::xdr_to_opaque(packet);
-    broadcastForgetIT(seq, bytes);
+    Literal,
+    SenderValue,
+    RecipientValue,
+    SameGuard
+};
+// Wire-only tags outside the native Bottom/SAFE/Data range.
+constexpr unsigned SENDER_VALUE = 3;
+constexpr unsigned RECIPIENT_VALUE = 4;
+constexpr unsigned SAME_AS_VALUE = 3; // in the guard field
+
+bool
+advertisesValue(Forget::Message const& msg)
+{
+    return msg.view == 1 && msg.value.tag == Forget::Value::Data &&
+           msg.guard.tag == Forget::Value::Bottom &&
+           (msg.kind == Forget::Prepare || msg.kind == Forget::Vote1);
 }
 
-void
-OverlayManagerImpl::broadcastForgetIT(uint64_t seq,
-                                      std::vector<uint8_t> const& bytes)
+bool
+isDataVote(Forget::Message const& msg)
+{
+    return msg.view == 1 && msg.value.tag == Forget::Value::Data &&
+           ((msg.kind == Forget::Vote1 && msg.guard.tag == Forget::Value::Bottom) ||
+            (msg.kind == Forget::Vote2 && msg.guard.tag == Forget::Value::Safe));
+}
+
+std::shared_ptr<StellarMessage>
+forgetEnvelope(uint64_t seq, uint64_t executed)
 {
     auto out = std::make_shared<StellarMessage>();
     out->type(CUSTOM_MESSAGE);
     auto& cm = out->customMessage();
     cm.msgType = CUSTOM_FORGET_NATIVE;
-    cm.view = seq; // independent BA instance; packet.view is its protocol view
-    cm.vp = mNormalExecuted;
-    cm.data.assign(bytes.begin(), bytes.end());
+    cm.view = seq;
+    cm.vp = executed;
+    cm.dependencyVp = 1; // advertise reference support, including on v1 packets
+    return out;
+}
+
+std::shared_ptr<StellarMessage>
+forgetPacket(uint64_t seq, uint64_t executed, Forget::Message const& msg,
+             VoteEncoding encoding)
+{
+    ForgetITPacket packet{};
+    bool literal = encoding == VoteEncoding::Literal;
+    bool sameGuard = encoding == VoteEncoding::SameGuard;
+    packet.wireVersion = literal ? 1 : 2;
+    packet.kind = msg.kind;
+    packet.view = msg.view;
+    packet.valueKind = msg.value.tag;
+    if (encoding == VoteEncoding::SenderValue)
+        packet.valueKind = SENDER_VALUE;
+    else if (encoding == VoteEncoding::RecipientValue)
+        packet.valueKind = RECIPIENT_VALUE;
+    else
+        packet.value = msg.value.data;
+    packet.guardKind = sameGuard ? SAME_AS_VALUE : msg.guard.tag;
+    if (!sameGuard)
+        packet.guard = msg.guard.data;
+    auto bytes = xdr::xdr_to_opaque(packet);
+    auto out = forgetEnvelope(seq, executed);
+    out->customMessage().data.assign(bytes.begin(), bytes.end());
+    return out;
+}
+
+bool
+decodeForgetPacket(ForgetITPacket& packet, uint64_t seq, ForgetITWire const& link,
+                   Forget const* instance, Forget::Message& msg)
+{
+    msg = {packet.kind, packet.view,
+           {packet.valueKind, std::move(packet.value)},
+           {packet.guardKind, std::move(packet.guard)}};
+    if (packet.wireVersion == 1)
+        return true;
+    if (packet.wireVersion != 2)
+        return false;
+    if (packet.guardKind == SAME_AS_VALUE)
+    {
+        if (msg.kind != Forget::Vote2 || msg.value.tag != Forget::Value::Data ||
+            !msg.guard.data.empty())
+            return false;
+        msg.guard = msg.value;
+        return true;
+    }
+    if (!msg.value.data.empty() || !msg.guard.data.empty() ||
+        (packet.valueKind != SENDER_VALUE && packet.valueKind != RECIPIENT_VALUE))
+        return false;
+    msg.value.tag = Forget::Value::Data;
+    if (!isDataVote(msg))
+        return false;
+    auto const& entry =
+        packet.valueKind == SENDER_VALUE ? link.received : link.sent;
+    if (entry.seq == seq && entry.bytes)
+    {
+        msg.value.data = *entry.bytes;
+        return true;
+    }
+    // A delayed peer may still refer to our view-1 vote after we have
+    // advertised the next batch. Use our retained vote for that exact instance.
+    if (packet.valueKind != RECIPIENT_VALUE || !instance)
+        return false;
+    auto const& views = instance->state().views;
+    auto first = views.find(1);
+    if (first == views.end() || !first->second.vote1)
+        return false;
+    msg.value.data = first->second.vote1->value.data;
+    return true;
+}
+
+}
+
+void
+OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
+{
+    std::array<std::shared_ptr<StellarMessage>, 4> packets{};
+    std::shared_ptr<std::string const> advertised;
+    bool vote = isDataVote(msg);
+    bool bind = advertisesValue(msg);
+    bool sameGuard = msg.guard.tag == Forget::Value::Data && msg.guard == msg.value;
+    for (auto const& [id, peer] : getAuthenticatedPeers())
+    {
+        if (!mNormalMembers.count(id))
+            continue;
+        auto& link = peer->forgetWire;
+        auto encoding = VoteEncoding::Literal;
+        if (vote && link.supportsReferences)
+        {
+            if (link.sent.matches(seq, msg.value.data))
+                encoding = VoteEncoding::SenderValue;
+            else if (link.received.matches(seq, msg.value.data))
+                encoding = VoteEncoding::RecipientValue;
+        }
+        else if (sameGuard && link.supportsReferences)
+            encoding = VoteEncoding::SameGuard;
+        auto& out = packets[static_cast<unsigned>(encoding)];
+        if (!out)
+            out = forgetPacket(seq, mNormalExecuted, msg, encoding);
+        peer->sendMessage(out);
+        if (bind && seq > link.sent.seq)
+        {
+            if (!advertised)
+                advertised = std::make_shared<std::string const>(msg.value.data);
+            link.sent = {seq, advertised};
+        }
+    }
     mForgetLastAdvertised = mNormalExecuted;
-    for (auto const& peer : getAuthenticatedPeers())
-        if (mNormalMembers.count(peer.first))
-            peer.second->sendMessage(out);
+}
+
+void
+OverlayManagerImpl::advertiseForgetITProgress()
+{
+    auto out = forgetEnvelope(0, mNormalExecuted);
+    for (auto const& [id, peer] : getAuthenticatedPeers())
+        if (mNormalMembers.count(id))
+            peer->sendMessage(out);
+    mForgetLastAdvertised = mNormalExecuted;
 }
 
 // Batch 1 starts at the fixed client ingress. All replicas anchor the
@@ -91,11 +220,13 @@ OverlayManagerImpl::startForgetIT(uint64_t seq, std::string const& data)
 
 void
 OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
-                                          NodeID const& sender)
+                                          NodeID const& sender,
+                                          ForgetITWire& link)
 {
     auto seq = cm.view;
     if (!mNormalMembers.count(sender))
         return;
+    link.supportsReferences |= cm.dependencyVp == 1;
     // Instance zero carries only progress when no native packet is pending.
     if (!seq)
     {
@@ -103,28 +234,30 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
             mForgetProgress->report(sender, cm.vp);
         return;
     }
-    if ((seq > mNormalExecuted && seq - mNormalExecuted > NORMAL_PATH_WINDOW) ||
-        (seq <= mNormalExecuted && !mNormalSlots.count(seq)))
-        return;
     Forget::Message msg;
     try
     {
         ForgetITPacket packet;
         std::vector<char> bytes(cm.data.begin(), cm.data.end());
         xdr::xdr_from_opaque(bytes, packet);
-        if (packet.wireVersion != 1)
-            return;
-        msg = {packet.kind,
-               packet.view,
-               {packet.valueKind, packet.value},
-               {packet.guardKind, packet.guard}};
         auto known = mNormalSlots.find(seq);
+        auto instance =
+            known == mNormalSlots.end() ? nullptr : known->second.forget.get();
+        if (!decodeForgetPacket(packet, seq, link, instance, msg))
+            return;
+        // Synchronize the link dictionary before the application lookahead
+        // filter. Delayed old instances cannot replace its newer binding.
+        if (advertisesValue(msg) && msg.guard.data.empty() &&
+            seq > link.received.seq)
+            link.received = {seq, std::make_shared<std::string const>(msg.value.data)};
+        if ((seq > mNormalExecuted && seq - mNormalExecuted > NORMAL_PATH_WINDOW) ||
+            (seq <= mNormalExecuted && !mNormalSlots.count(seq)))
+            return;
         auto valid = [&](Forget::Value const& value) {
             // The common value was already parsed when this instance started.
             // Full-value equality is retained; avoid reparsing every vote.
             if (value.tag == Forget::Value::Data &&
-                known != mNormalSlots.end() && known->second.forget &&
-                value.data == known->second.forget->state().input)
+                instance && value.data == instance->state().input)
                 return true;
             return value.valid() &&
                    (value.tag != Forget::Value::Data ||
@@ -212,7 +345,7 @@ OverlayManagerImpl::tickForgetIT()
     // Once everyone has executed a prefix, its timers and late votes can no
     // longer help anyone. Retire it before any timeout can start an echo wave.
     if (mForgetLastAdvertised < mNormalExecuted)
-        broadcastForgetIT(0, {});
+        advertiseForgetITProgress();
     mForgetProgress->report(mApp.getConfig().NODE_SEED.getPublicKey(),
                             mNormalExecuted);
     auto retired = mForgetProgress->retireExecuted(mNormalSlots);

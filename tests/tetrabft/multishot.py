@@ -26,6 +26,7 @@ PRE = r'''
 #include "overlay/NormalPathConsensus.h"
 #include "overlay/ExperimentBatch.h"
 #include "overlay/ForgetITConsensus.h"
+#include "overlay/ForgetITWire.h"
 #include "overlay/ITHSBlogConsensus.h"
 #include <functional>
 #include "xdrpp/marshal.h"
@@ -50,6 +51,9 @@ struct Delivery {int sender, receiver;StellarMessage message;};
 std::vector<Delivery> events;
 int active=-1;
 uint64_t fakeForgetNow=0;
+bool advertiseVoteReferences=true;
+struct VoteTraffic {size_t literal=0, compact=0, bytes=0;};
+std::map<std::pair<uint64_t,unsigned>,VoteTraffic> voteTraffic;
 uint64_t fakeITHSNow=1000;
 std::set<std::pair<uint64_t,int>> proposals;
 std::map<uint64_t,int> acked;
@@ -63,10 +67,20 @@ void emit(int receiver,StellarMessage const& m){
   else forgetWorkRecipients[cm.view].push_back(receiver);
  }
  if(t==CUSTOM_ITHS_BLOG){ITHSBlogPacket p;std::vector<char> b(m.customMessage().data.begin(),m.customMessage().data.end());xdr::xdr_from_opaque(b,p);if(p.kind==2)proposals.emplace(m.customMessage().view,active);if(p.kind==6)assert(p.view==0);}
- if(t==CUSTOM_FORGET_NATIVE && m.customMessage().view){ForgetITPacket p;std::vector<char> b(m.customMessage().data.begin(),m.customMessage().data.end());xdr::xdr_from_opaque(b,p);if(p.kind==1)proposals.emplace(m.customMessage().view,active);}
+ if(t==CUSTOM_FORGET_NATIVE && cm.view){
+  ForgetITPacket p;std::vector<char> bytes(cm.data.begin(),cm.data.end());xdr::xdr_from_opaque(bytes,p);
+  if(p.kind==1)proposals.emplace(cm.view,active);
+  if(p.view==1 && (p.kind==2 || p.kind==3)){
+   auto& traffic=voteTraffic[{cm.view,p.kind}];
+   traffic.bytes+=xdr::xdr_size(m);
+   if(p.wireVersion==2){assert(p.value.empty() && p.guard.empty());++traffic.compact;}
+   else ++traffic.literal;
+  }
+ }
  if(t==CUSTOM_TETRA_PROPOSE || t==CUSTOM_SIMPLE_PROPOSE || t==CUSTOM_FORGET_PREPARE)
   proposals.emplace(m.customMessage().view,active);
  events.push_back({active,receiver,m});
+ if(!advertiseVoteReferences && t==CUSTOM_FORGET_NATIVE)events.back().message.customMessage().dependencyVp=0;
 }
 struct Secret {NodeID id;NodeID getPublicKey()const{return id;}};
 struct Config {Secret NODE_SEED;bool SEND_CUSTOM_MESSAGE=false;std::set<NodeID> QUORUM_SET;};
@@ -78,10 +92,11 @@ struct VirtualTimer {std::function<void()> fn;std::chrono::milliseconds delay{};
  static void onFailureNoop(){}
 };
 struct LocalNode{template<class F>static void forAllNodes(std::set<NodeID> const&s,F fn){for(auto const& n:s)fn(n);}};
-struct Peer {using pointer=std::shared_ptr<Peer>;NodeID id;void sendMessage(std::shared_ptr<StellarMessage> m){emit(id.ed25519()[31],*m);}};
+struct Peer {ForgetITWire forgetWire;using pointer=std::shared_ptr<Peer>;NodeID id;void sendMessage(std::shared_ptr<StellarMessage> m){emit(id.ed25519()[31],*m);}};
 namespace experiment {
 bool TETRABFT_MODE=false,SIMPLE_IT_MODE=false,FORGET_IT_MODE=false,SIMPLE_IT_OPTIMISTIC=true,ITHS_MODE=false;
-constexpr size_t NORMAL_PATH_WINDOW=64,SERVER_BATCH_SIZE=2;
+constexpr size_t NORMAL_PATH_WINDOW=64;
+size_t SERVER_BATCH_SIZE=2;
 constexpr uint64_t FORGET_IT_DELTA_MS=100,ITHS_BLOG_DELTA_MS=10;
 struct ClientAck {uint64_t batchId;int clientFd;};
 struct BlockKey {uint64_t seq;Hash hash;bool operator<(BlockKey const& b)const{return std::tie(seq,hash)<std::tie(b.seq,b.hash);}};
@@ -107,7 +122,13 @@ struct Replica {
  bool listener=false;
  void swap(){input.swap(queue);g_blockClientAcks.swap(acks);g_kvStore.swap(kv);std::swap(g_clientListenerActive,listener);}
 };
-TransactionBatch batch(uint64_t id){TransactionBatch b;b.transactions={{id,"UPDATE x "+std::to_string(id),5,"client"},{id,"UPDATE y two",6,"client"}};return b;}
+TransactionBatch batch(uint64_t id){
+ TransactionBatch b;
+ b.transactions={{id,"UPDATE x "+std::to_string(id),5,"client"},{id,"UPDATE y two",6,"client"}};
+ for(size_t j=2;j<SERVER_BATCH_SIZE;++j)
+  b.transactions.push_back({id*1000+j,"UPDATE k"+std::to_string(j)+" value"+std::to_string(j),1650000000,"client"});
+ return b;
+}
 struct Network {
  int n, ingress;
  int crashed=-1;
@@ -115,7 +136,7 @@ struct Network {
  explicit Network(int mode,int count):n(count),ingress(n-1),replicas(n){
   TETRABFT_MODE=mode==0;SIMPLE_IT_MODE=mode==1||mode==2;FORGET_IT_MODE=mode==3;SIMPLE_IT_OPTIMISTIC=mode==1;ITHS_MODE=mode==4;
   forgetWorkRecipients.clear();forgetInputRequests.clear();
-  events.clear();proposals.clear();acked.clear();fakeForgetNow=0;fakeITHSNow=1000;
+  voteTraffic.clear();events.clear();proposals.clear();acked.clear();fakeForgetNow=0;fakeITHSNow=1000;
   for(int id=0;id<n;++id){auto& r=replicas[id];auto& cfg=r.overlay.mApp.cfg;
    cfg.NODE_SEED.id=node(id);cfg.SEND_CUSTOM_MESSAGE=id==ingress;r.listener=id==ingress;
    for(int j=0;j<n;++j){cfg.QUORUM_SET.insert(node(j));if(j!=id){auto p=std::make_shared<Peer>();p->id=node(j);r.overlay.peers[node(j)]=p;}}
@@ -123,7 +144,7 @@ struct Network {
   }
  }
  template<class F>void invoke(int id,F action){active=id;replicas[id].swap();action(replicas[id].overlay);replicas[id].swap();active=-1;}
- void deliver(Delivery const& d){invoke(d.receiver,[&](auto& o){if(d.message.customMessage().msgType==CUSTOM_EXPERIMENT_WORK)o.normalReceiveWork(d.message.customMessage(),node(d.sender));else if(d.message.customMessage().msgType==CUSTOM_FORGET_NATIVE)o.handleForgetITMessage(d.message.customMessage(),node(d.sender));else if(d.message.customMessage().msgType==CUSTOM_ITHS_BLOG)o.handleITHSBlogMessage(d.message.customMessage(),node(d.sender));else o.handleNormalMessage(d.message,node(d.sender));});}
+ void deliver(Delivery const& d){invoke(d.receiver,[&](auto& o){if(d.message.customMessage().msgType==CUSTOM_EXPERIMENT_WORK)o.normalReceiveWork(d.message.customMessage(),node(d.sender));else if(d.message.customMessage().msgType==CUSTOM_FORGET_NATIVE)o.handleForgetITMessage(d.message.customMessage(),node(d.sender),o.peers.at(node(d.sender))->forgetWire);else if(d.message.customMessage().msgType==CUSTOM_ITHS_BLOG)o.handleITHSBlogMessage(d.message.customMessage(),node(d.sender));else o.handleNormalMessage(d.message,node(d.sender));});}
  void enqueue(int count,int first=1){for(int i=first;i<first+count;++i)replicas[ingress].queue.push_back(batch(i));invoke(ingress,[](auto&o){o.normalProp();});}
  void fireTimers(){for(int id=0;id<n;++id){auto& o=replicas[id].overlay;if(o.mITHSBlogDeadline&&*o.mITHSBlogDeadline<=fakeITHSNow){assert(o.mITHSBlogTimer&&o.mITHSBlogTimer->fn);auto fn=o.mITHSBlogTimer->fn;o.mITHSBlogTimer->fn={};invoke(id,[&](auto&){fn();});}}}
  void drain(unsigned seed,bool holdFirstCommit=false,bool driveTimers=true){std::mt19937 rng(seed);size_t count=0;
@@ -170,6 +191,23 @@ void network(int mode,int n,unsigned seed,int batches){
   }
  }
  for(auto const& r:net.replicas)assert(r.overlay.mNormalExecuted==uint64_t(batches));
+}
+void forgetVoteTraffic(){
+ SERVER_BATCH_SIZE=100;
+ advertiseVoteReferences=false;
+ network(3,49,47,2);
+ auto fullBytes=voteTraffic.at({2,2}).bytes+voteTraffic.at({2,3}).bytes;
+ advertiseVoteReferences=true;
+ network(3,49,47,2);
+ auto v1=voteTraffic.at({2,2}), v2=voteTraffic.at({2,3});
+ assert(v1.compact && v1.literal && v1.literal+v1.compact==49*48);
+ assert(v2.compact==49*48 && v2.literal==0);
+ auto compactBytes=v1.bytes+v2.bytes;
+ assert(compactBytes<fullBytes);
+ std::cout<<"49 replicas, second 100-transaction batch: "<<v1.compact<<"/"<<49*48
+          <<" VOTE1 and "<<v2.compact<<"/"<<49*48<<" VOTE2 omit batch bytes. "
+          <<"Serialized vote bytes: "<<fullBytes<<" literal, "<<compactBytes<<" compact.\n";
+ SERVER_BATCH_SIZE=2;
 }
 void sequentialClients(int mode){
  Network net(mode,4);
@@ -238,7 +276,44 @@ void forgetWireValues(){
  assert(!events.empty());auto const& cm=events.front().message.customMessage();assert(cm.data.size()>100000);
  ForgetITPacket p;std::vector<char> bytes(cm.data.begin(),cm.data.end());xdr::xdr_from_opaque(bytes,p);
  assert(p.value==av && p.guard==bv && p.view==2 && p.kind==3);
- net.invoke(0,[&](auto&o){CustomMessage broken;broken.msgType=CUSTOM_FORGET_NATIVE;broken.view=1;broken.data="bad";o.handleForgetITMessage(broken,node(3));assert(o.mNormalSlots.empty());});
+ net.invoke(0,[&](auto&o){CustomMessage broken;broken.msgType=CUSTOM_FORGET_NATIVE;broken.view=1;broken.data="bad";o.handleForgetITMessage(broken,node(3),o.peers.at(node(3))->forgetWire);assert(o.mNormalSlots.empty());});
+}
+void forgetWireReferences(){
+ using C=ForgetITConsensus<NodeID>;
+ Network net(3,4);
+ auto a=C::Value::value(batch(1).serialize()), b=C::Value::value(batch(2).serialize());
+ auto& tx=net.replicas[0].overlay.peers.at(node(1))->forgetWire;
+ auto& rx=net.replicas[1].overlay.peers.at(node(0))->forgetWire;
+ auto send=[&](C::Message const& msg,int to=1){
+  events.clear();
+  net.invoke(0,[&](auto& o){o.sendForgetIT(2,msg);});
+  auto it=std::find_if(events.begin(),events.end(),[&](auto const& d){return d.receiver==to;});
+  assert(it!=events.end());return *it;
+ };
+ auto packet=[](Delivery const& d){
+  auto const& data=d.message.customMessage().data;
+  ForgetITPacket p;xdr::xdr_from_opaque(std::vector<char>(data.begin(),data.end()),p);return p;
+ };
+ tx.supportsReferences=true;
+ auto first=send({C::Vote1,1,a,{}});assert(packet(first).value==a.data);net.deliver(first);
+ auto repeated=send({C::Vote2,1,a,C::Value::safe()});
+ assert(packet(repeated).wireVersion==2 && packet(repeated).value.empty());
+ net.deliver(repeated);
+ auto& received=net.replicas[1].overlay.mNormalSlots.at(2).forgetEarly;
+ assert(received.back().second.value==a);
+ auto different=send({C::Vote2,1,b,C::Value::safe()});
+ assert(packet(different).wireVersion==1 && packet(different).value==b.data);
+ net.deliver(different);assert(received.back().second.value==b);
+ auto recovery=send({C::Vote2,2,b,b});
+ assert(packet(recovery).value==b.data && packet(recovery).guard.empty());
+ net.deliver(recovery);assert(received.back().second.guard==b);
+ auto distinct=send({C::Vote2,2,b,a});assert(packet(distinct).guard==a.data);
+ // An old peer never advertised support. A replacement connection also
+ // needs a fresh binding even if it advertises support immediately.
+ assert(packet(send({C::Vote2,1,a,C::Value::safe()},2)).value==a.data);
+ tx={};rx={};tx.supportsReferences=true;
+ received.clear();net.deliver(repeated);assert(received.empty() && !rx.received.bytes);
+ assert(packet(send({C::Vote2,1,a,C::Value::safe()})).value==a.data);
 }
 void forgetNativeRotation(){
  Network net(3,4);net.enqueue(1);
@@ -278,7 +353,7 @@ void forgetSilentBatchLeader(){
  }
 }
 int main(){
- network(3,49,47,2);forgetSilentBatchLeader();transitions();rejectMalformed();forgetNativeRotation();forgetWireValues();ithsNativeRotation();
+ forgetWireReferences();forgetVoteTraffic();forgetSilentBatchLeader();transitions();rejectMalformed();forgetNativeRotation();forgetWireValues();ithsNativeRotation();
  for(int mode=0;mode<5;++mode){sequentialClients(mode);for(int n:{4,7,8}){if(mode==3 && n==8)continue;for(unsigned seed=0;seed<10;++seed)network(mode,n,seed,2*n+3);}network(mode,4,99,140);}
  std::cout<<"Adapter simulations passed, including 49-replica Forget-IT leader-only forwarding; native TetraBFT/Simple-IT rotation and overlap, Forget-IT/IT-HS native view-change wire and timer tests, full lock/guard payloads, duplicate/reordered delivery, bounded retention, single outstanding batch, empty-chain drain, exactly-once ACKs, malformed proposals.\n";
 }

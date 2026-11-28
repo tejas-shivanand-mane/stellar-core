@@ -130,12 +130,13 @@ class OverlayManagerImpl : public OverlayManager
     bool advanceTetraBFT(uint64_t seq);
     bool advanceForgetIT(uint64_t seq);
     void tickForgetIT();
-    void handleForgetITMessage(CustomMessage const& cm, NodeID const& sender);
+    void handleForgetITMessage(CustomMessage const& cm, NodeID const& sender,
+                               ForgetITWire& link);
     void setForgetITIngress(NodeID const& ingress);
     void startForgetIT(uint64_t seq, std::string const& data);
     void sendForgetIT(uint64_t seq,
                       ForgetITConsensus<NodeID>::Message const& msg);
-    void broadcastForgetIT(uint64_t seq, std::vector<uint8_t> const& bytes);
+    void advertiseForgetITProgress();
     std::optional<ForgetITProgress<NodeID>> mForgetProgress;
     uint64_t mForgetLastAdvertised = 0;
     bool advanceSimpleIT(uint64_t seq);

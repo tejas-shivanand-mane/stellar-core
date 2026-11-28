@@ -471,8 +471,8 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
     if (type == CUSTOM_FORGET_NATIVE)
     {
         if (FORGET_IT_MODE)
-            handleForgetITMessage(stellarMsg.customMessage(),
-                                  peer->getPeerID());
+            handleForgetITMessage(stellarMsg.customMessage(), peer->getPeerID(),
+                                  peer->forgetWire);
         return;
     }
     if (type == CUSTOM_EXPERIMENT_WORK)

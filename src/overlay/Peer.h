@@ -9,6 +9,7 @@
 #include "lib/json/json.h"
 #include "main/AppConnector.h"
 #include "medida/timer.h"
+#include "overlay/ForgetITWire.h"
 #include "overlay/Hmac.h"
 #include "overlay/PeerBareAddress.h"
 #include "transactions/TransactionFrameBase.h"
@@ -90,6 +91,7 @@ class Peer : public std::enable_shared_from_this<Peer>,
         std::chrono::seconds(300);
 
     typedef std::shared_ptr<Peer> pointer;
+    ForgetITWire forgetWire; // accessed on the overlay main thread
 
     enum PeerState
     {
