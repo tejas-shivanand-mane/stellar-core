@@ -131,6 +131,7 @@ class OverlayManagerImpl : public OverlayManager
     bool advanceForgetIT(uint64_t seq);
     void tickForgetIT();
     void handleForgetITMessage(CustomMessage const& cm, NodeID const& sender);
+    void setForgetITIngress(NodeID const& ingress);
     void startForgetIT(uint64_t seq, std::string const& data);
     void sendForgetIT(uint64_t seq,
                       ForgetITConsensus<NodeID>::Message const& msg);
@@ -164,8 +165,7 @@ class OverlayManagerImpl : public OverlayManager
     std::set<NodeID> mNormalMembers;
     std::optional<NodeID> mNormalLeader;
     std::map<uint64_t, NormalSlot> mNormalSlots;
-    uint64_t mNormalNextSeq =
-        1; // Forget-IT / IT-HS independent instance sequence
+    uint64_t mNormalNextSeq = 1; // next IT-HS instance at the ingress
     uint64_t mNormalReady = 0;   // next proposal may overlap current commit
     uint64_t mNormalNotarized = 0;
     uint64_t mNormalLastReal = 0;

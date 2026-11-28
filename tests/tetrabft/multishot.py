@@ -103,6 +103,7 @@ struct Replica {
 TransactionBatch batch(uint64_t id){TransactionBatch b;b.transactions={{id,"UPDATE x "+std::to_string(id),5,"client"},{id,"UPDATE y two",6,"client"}};return b;}
 struct Network {
  int n, ingress;
+ int crashed=-1;
  std::vector<Replica> replicas;
  explicit Network(int mode,int count):n(count),ingress(n-1),replicas(n){
   TETRABFT_MODE=mode==0;SIMPLE_IT_MODE=mode==1||mode==2;FORGET_IT_MODE=mode==3;SIMPLE_IT_OPTIMISTIC=mode==1;ITHS_MODE=mode==4;
@@ -126,6 +127,7 @@ struct Network {
    // additionally tolerate arbitrary reordering across the entire queue.
    if(FORGET_IT_MODE||ITHS_MODE)for(size_t j=0;j<k;++j)if(events[j].sender==events[k].sender && events[j].receiver==events[k].receiver){k=j;break;}
    auto d=events[k];events.erase(events.begin()+k);
+   if(d.sender==crashed || d.receiver==crashed)continue;
    if(holdFirstCommit && d.message.customMessage().msgType==CUSTOM_SIMPLE_COMMIT && d.message.customMessage().view==1)continue;
    deliver(d);if(rng()%7==0)deliver(d); // delayed and duplicate deliveries
   }
@@ -141,7 +143,10 @@ struct Network {
    assert(r.kv.at("x")==std::to_string(batches));assert(r.acks.empty());
   }
   assert(acked.size()==size_t(batches));for(auto [id,count]:acked)assert(count==1);
-  for(auto [slot,id]:proposals)assert(id==((FORGET_IT_MODE||ITHS_MODE)?ingress:int((slot-1)%n)));
+  for(auto [slot,id]:proposals){
+   int first=FORGET_IT_MODE?ingress:0;
+   assert(id==(ITHS_MODE?ingress:int((first+slot-1)%n)));
+  }
  }
 };
 void network(int mode,int n,unsigned seed,int batches){
@@ -232,8 +237,27 @@ void forgetNativeRotation(){
  for(auto const&r:net.replicas){assert(r.overlay.mNormalExecuted==1);assert(r.overlay.mNormalSlots.at(1).forget->state().view==2);assert(r.kv.at("x")=="1");}
  assert(acked[1]==1);assert(proposals.count({1,3}) && proposals.count({1,0}));
 }
+void forgetSilentBatchLeader(){
+ Network net(3,4);
+ net.enqueue(1);net.drain(81);net.check(1);
+ // Ingress 3 accepts the next batch, but replica 0 crashes before PREPARE.
+ net.crashed=0;
+ net.enqueue(1,2);net.drain(82);
+ assert(acked.size()==1);
+ for(auto time:{300,400}){
+  fakeForgetNow=time;
+  for(int id=1;id<4;++id)net.invoke(id,[](auto& o){o.tickForgetIT();});
+  net.drain(time);
+ }
+ assert(acked.size()==2 && acked.at(2)==1);
+ assert(!proposals.count({2,0}) && proposals.count({2,1}));
+ for(int id=1;id<4;++id){
+  auto const& r=net.replicas[id];
+  assert(r.overlay.mNormalExecuted==2 && r.kv.at("x")=="2");
+ }
+}
 int main(){
- transitions();rejectMalformed();forgetNativeRotation();forgetWireValues();ithsNativeRotation();
+ forgetSilentBatchLeader();transitions();rejectMalformed();forgetNativeRotation();forgetWireValues();ithsNativeRotation();
  for(int mode=0;mode<5;++mode){sequentialClients(mode);for(int n:{4,7,8}){if(mode==3 && n==8)continue;for(unsigned seed=0;seed<10;++seed)network(mode,n,seed,2*n+3);}network(mode,4,99,140);}
  std::cout<<"145 adapter simulations passed; native TetraBFT/Simple-IT rotation and overlap, Forget-IT/IT-HS native view-change wire and timer tests, full lock/guard payloads, duplicate/reordered delivery, bounded retention, single outstanding batch, empty-chain drain, exactly-once ACKs, malformed proposals.\n";
 }

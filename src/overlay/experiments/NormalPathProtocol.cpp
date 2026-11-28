@@ -23,7 +23,7 @@ OverlayManagerImpl::initializeNormalPath()
         auto const& cfg = mApp.getConfig();
         // Forget-IT / IT-HS run independent instances with native view changes.
         // TetraBFT and Simple-IT have native multi-shot leader schedules.
-        if ((FORGET_IT_MODE || ITHS_MODE) && cfg.SEND_CUSTOM_MESSAGE)
+        if (ITHS_MODE && cfg.SEND_CUSTOM_MESSAGE)
             mNormalLeader = cfg.NODE_SEED.getPublicKey();
         mNormalMembers.insert(mApp.getConfig().NODE_SEED.getPublicKey());
         LocalNode::forAllNodes(cfg.QUORUM_SET, [&](NodeID const& id) {
@@ -39,7 +39,11 @@ OverlayManagerImpl::initializeNormalPath()
         mNormalLeaders.assign(mNormalMembers.begin(), mNormalMembers.end());
         mNormalQuorum = mNormalMembers.size() - (mNormalMembers.size() - 1) / 3;
         if (FORGET_IT_MODE)
+        {
+            if (cfg.SEND_CUSTOM_MESSAGE)
+                setForgetITIngress(cfg.NODE_SEED.getPublicKey());
             mForgetProgress.emplace(mNormalLeaders);
+        }
         if (ITHS_MODE)
             CLOG_INFO(
                 Overlay,
@@ -196,10 +200,20 @@ OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
     auto seq = cm.view;
     if (!mNormalMembers.count(sender) || seq <= mNormalExecuted ||
         seq - mNormalExecuted > NORMAL_PATH_WINDOW ||
-        !(normalLeader(seq) == mApp.getConfig().NODE_SEED.getPublicKey()) ||
-        mNormalWork.count(seq) || sha256(cm.data) != cm.blockHash)
+        mNormalWork.count(seq))
         return;
-    if (!(TETRABFT_MODE && cm.data.empty()) && !mNormalBatches.get(cm.data))
+    if (FORGET_IT_MODE)
+    {
+        auto slot = mNormalSlots.find(seq);
+        if (!mNormalLeader || !(sender == *mNormalLeader) ||
+            cm.data.size() > 90000 ||
+            (slot != mNormalSlots.end() && slot->second.proposed))
+            return;
+    }
+    else if (!(normalLeader(seq) == mApp.getConfig().NODE_SEED.getPublicKey()))
+        return;
+    if (sha256(cm.data) != cm.blockHash ||
+        (!(TETRABFT_MODE && cm.data.empty()) && !mNormalBatches.get(cm.data)))
         return;
     mNormalWork.emplace(seq, NormalWork{cm.data});
     normalProp();
@@ -208,11 +222,22 @@ OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
 void
 OverlayManagerImpl::normalProp()
 {
-    uint64_t seq =
-        (FORGET_IT_MODE || ITHS_MODE) ? mNormalNextSeq : mNormalReady + 1;
+    uint64_t seq = FORGET_IT_MODE ? mNormalExecuted + 1
+                   : ITHS_MODE   ? mNormalNextSeq
+                                 : mNormalReady + 1;
     auto existing = mNormalSlots.find(seq);
     if (existing != mNormalSlots.end() && existing->second.proposed)
         return;
+    if (FORGET_IT_MODE && !mApp.getConfig().SEND_CUSTOM_MESSAGE)
+    {
+        auto work = mNormalWork.find(seq);
+        if (work != mNormalWork.end())
+        {
+            startForgetIT(seq, work->second.data);
+            normalAdvance(seq);
+        }
+        return;
+    }
     std::string data;
     if (FORGET_IT_MODE || ITHS_MODE)
     {
@@ -223,13 +248,21 @@ OverlayManagerImpl::normalProp()
         if (!g_clientListenerActive || !tryBuildServerBatch(batch, acks))
             return;
         data = batch.serialize();
-        g_blockClientAcks[BlockKey{seq, sha256(data)}] = std::move(acks);
-        ++mNormalNextSeq;
+        auto digest = sha256(data);
+        g_blockClientAcks[BlockKey{seq, digest}] = std::move(acks);
         if (ITHS_MODE)
-            startITHSBlog(seq, data,
-                          0); // ingress creates and distributes a common epoch
+        {
+            ++mNormalNextSeq;
+            startITHSBlog(seq, data, 0);
+        }
         else
+        {
+            // Give replicas their instance input even if the designated
+            // proposer crashes before sending PREPARE. No reply is needed.
+            if (!(normalLeader(seq) == *mNormalLeader))
+                normalSend(CUSTOM_EXPERIMENT_WORK, seq, digest, data);
             startForgetIT(seq, data);
+        }
         normalAdvance(seq);
         return;
     }

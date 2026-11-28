@@ -57,6 +57,16 @@ OverlayManagerImpl::broadcastForgetIT(uint64_t seq,
             peer.second->sendMessage(out);
 }
 
+// Batch 1 starts at the fixed client ingress. All replicas anchor the
+// same membership order there and advance one position per batch.
+void
+OverlayManagerImpl::setForgetITIngress(NodeID const& ingress)
+{
+    auto first = std::find(mNormalLeaders.begin(), mNormalLeaders.end(), ingress);
+    std::rotate(mNormalLeaders.begin(), first, mNormalLeaders.end());
+    mNormalLeader = ingress;
+}
+
 void
 OverlayManagerImpl::startForgetIT(uint64_t seq, std::string const& data)
 {
@@ -67,10 +77,8 @@ OverlayManagerImpl::startForgetIT(uint64_t seq, std::string const& data)
         throw std::invalid_argument(
             "Forget-IT requires a first leader and a batch <=90000 bytes");
     auto leaders = mNormalLeaders;
-    auto first = std::find(leaders.begin(), leaders.end(), *mNormalLeader);
+    auto first = leaders.begin() + (seq - 1) % leaders.size();
     std::rotate(leaders.begin(), first, leaders.end());
-    // Preserve the benchmark's existing initial proposer. Later views follow
-    // one fixed round-robin schedule; committing never advances the view.
     slot.forget = std::make_unique<Forget>(
         mApp.getConfig().NODE_SEED.getPublicKey(), std::move(leaders), data,
         forgetNow(), FORGET_IT_DELTA_MS);
@@ -139,12 +147,15 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
         if (seq == 1 && msg.kind == Forget::Prepare && msg.view == 1 &&
             msg.value.tag == Forget::Value::Data &&
             msg.guard.tag == Forget::Value::Bottom)
-            mNormalLeader = sender;
+            setForgetITIngress(sender);
     }
     auto& slot = mNormalSlots[seq];
     if (!slot.forget)
     {
+        // For remote proposers the ingress supplies input independently.
+        // Their PREPARE can arrive first over a different peer connection.
         if (mNormalLeader && sender == *mNormalLeader &&
+            sender == normalLeader(seq) &&
             msg.kind == Forget::Prepare && msg.view == 1 &&
             msg.value.tag == Forget::Value::Data &&
             msg.guard.tag == Forget::Value::Bottom)

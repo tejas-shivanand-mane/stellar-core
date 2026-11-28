@@ -477,7 +477,7 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
     }
     if (type == CUSTOM_EXPERIMENT_WORK)
     {
-        if (TETRABFT_MODE || SIMPLE_IT_MODE)
+        if (TETRABFT_MODE || SIMPLE_IT_MODE || FORGET_IT_MODE)
             normalReceiveWork(stellarMsg.customMessage(), peer->getPeerID());
         return;
     }
