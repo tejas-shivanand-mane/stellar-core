@@ -151,6 +151,7 @@ class OverlayManagerImpl : public OverlayManager
         bool tetraVoted = false;
         bool tetraNotarized = false;
         std::unique_ptr<ForgetITConsensus<NodeID>> forget;
+        uint64_t forgetInputRetryAt = 0;
         std::vector<std::pair<NodeID, ForgetITConsensus<NodeID>::Message>>
             forgetEarly;
         std::unique_ptr<ITHSBlogConsensus<NodeID>> iths;
@@ -180,6 +181,8 @@ class OverlayManagerImpl : public OverlayManager
     Hash normalDigest(uint64_t seq, Hash const& parent,
                       std::string const& data) const;
     bool normalTakeWork(uint64_t seq, std::string& data);
+    bool normalSendWork(NodeID const& recipient, uint64_t seq,
+                        std::string const& data, Hash const& digest);
     void normalReceiveWork(CustomMessage const& cm, NodeID const& sender);
     uint64_t mNormalExecuted = 0;
     size_t mNormalQuorum = 0;

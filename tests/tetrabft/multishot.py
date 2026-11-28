@@ -53,8 +53,15 @@ uint64_t fakeForgetNow=0;
 uint64_t fakeITHSNow=1000;
 std::set<std::pair<uint64_t,int>> proposals;
 std::map<uint64_t,int> acked;
+std::map<uint64_t,std::vector<int>> forgetWorkRecipients;
+std::map<uint64_t,std::set<int>> forgetInputRequests;
 void emit(int receiver,StellarMessage const& m){
- auto t=m.customMessage().msgType;
+ auto const& cm=m.customMessage();
+ auto t=cm.msgType;
+ if(t==CUSTOM_EXPERIMENT_WORK){
+  if(cm.data.empty())forgetInputRequests[cm.view].insert(active);
+  else forgetWorkRecipients[cm.view].push_back(receiver);
+ }
  if(t==CUSTOM_ITHS_BLOG){ITHSBlogPacket p;std::vector<char> b(m.customMessage().data.begin(),m.customMessage().data.end());xdr::xdr_from_opaque(b,p);if(p.kind==2)proposals.emplace(m.customMessage().view,active);if(p.kind==6)assert(p.view==0);}
  if(t==CUSTOM_FORGET_NATIVE && m.customMessage().view){ForgetITPacket p;std::vector<char> b(m.customMessage().data.begin(),m.customMessage().data.end());xdr::xdr_from_opaque(b,p);if(p.kind==1)proposals.emplace(m.customMessage().view,active);}
  if(t==CUSTOM_TETRA_PROPOSE || t==CUSTOM_SIMPLE_PROPOSE || t==CUSTOM_FORGET_PREPARE)
@@ -107,6 +114,7 @@ struct Network {
  std::vector<Replica> replicas;
  explicit Network(int mode,int count):n(count),ingress(n-1),replicas(n){
   TETRABFT_MODE=mode==0;SIMPLE_IT_MODE=mode==1||mode==2;FORGET_IT_MODE=mode==3;SIMPLE_IT_OPTIMISTIC=mode==1;ITHS_MODE=mode==4;
+  forgetWorkRecipients.clear();forgetInputRequests.clear();
   events.clear();proposals.clear();acked.clear();fakeForgetNow=0;fakeITHSNow=1000;
   for(int id=0;id<n;++id){auto& r=replicas[id];auto& cfg=r.overlay.mApp.cfg;
    cfg.NODE_SEED.id=node(id);cfg.SEND_CUSTOM_MESSAGE=id==ingress;r.listener=id==ingress;
@@ -152,6 +160,15 @@ struct Network {
 void network(int mode,int n,unsigned seed,int batches){
  Network net(mode,n);net.enqueue(batches);net.drain(seed);net.check(batches);
  assert(proposals.size()==size_t(batches+(TETRABFT_MODE?3:0)));
+ if(FORGET_IT_MODE){
+  assert(forgetInputRequests.empty());
+  for(int seq=1;seq<=batches;++seq){
+   int leader=(net.ingress+seq-1)%n;
+   auto const& copies=forgetWorkRecipients[seq];
+   if(leader==net.ingress)assert(copies.empty());
+   else assert(copies==std::vector<int>{leader});
+  }
+ }
  for(auto const& r:net.replicas)assert(r.overlay.mNormalExecuted==uint64_t(batches));
 }
 void sequentialClients(int mode){
@@ -244,22 +261,26 @@ void forgetSilentBatchLeader(){
  net.crashed=0;
  net.enqueue(1,2);net.drain(82);
  assert(acked.size()==1);
- for(auto time:{300,400}){
+ assert(forgetWorkRecipients[2]==std::vector<int>{0});
+ for(unsigned time=100;time<=2000 && acked.size()<2;time+=100){
   fakeForgetNow=time;
   for(int id=1;id<4;++id)net.invoke(id,[](auto& o){o.tickForgetIT();});
   net.drain(time);
  }
  assert(acked.size()==2 && acked.at(2)==1);
  assert(!proposals.count({2,0}) && proposals.count({2,1}));
+ assert((forgetInputRequests.at(2)==std::set<int>{1,2}));
+ for(int recipient:forgetWorkRecipients.at(2))
+  assert(recipient==0 || forgetInputRequests.at(2).count(recipient));
  for(int id=1;id<4;++id){
   auto const& r=net.replicas[id];
   assert(r.overlay.mNormalExecuted==2 && r.kv.at("x")=="2");
  }
 }
 int main(){
- forgetSilentBatchLeader();transitions();rejectMalformed();forgetNativeRotation();forgetWireValues();ithsNativeRotation();
+ network(3,49,47,2);forgetSilentBatchLeader();transitions();rejectMalformed();forgetNativeRotation();forgetWireValues();ithsNativeRotation();
  for(int mode=0;mode<5;++mode){sequentialClients(mode);for(int n:{4,7,8}){if(mode==3 && n==8)continue;for(unsigned seed=0;seed<10;++seed)network(mode,n,seed,2*n+3);}network(mode,4,99,140);}
- std::cout<<"145 adapter simulations passed; native TetraBFT/Simple-IT rotation and overlap, Forget-IT/IT-HS native view-change wire and timer tests, full lock/guard payloads, duplicate/reordered delivery, bounded retention, single outstanding batch, empty-chain drain, exactly-once ACKs, malformed proposals.\n";
+ std::cout<<"Adapter simulations passed, including 49-replica Forget-IT leader-only forwarding; native TetraBFT/Simple-IT rotation and overlap, Forget-IT/IT-HS native view-change wire and timer tests, full lock/guard payloads, duplicate/reordered delivery, bounded retention, single outstanding batch, empty-chain drain, exactly-once ACKs, malformed proposals.\n";
 }
 '''
 

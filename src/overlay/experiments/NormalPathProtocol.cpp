@@ -174,23 +174,31 @@ OverlayManagerImpl::normalTakeWork(uint64_t seq, std::string& data)
         if (it->second.forwarded == std::chrono::steady_clock::time_point{} ||
             now - it->second.forwarded >= std::chrono::seconds(1))
         {
-            auto peers = getAuthenticatedPeers();
-            auto peer = peers.find(leader);
-            if (peer != peers.end())
-            {
-                auto msg = std::make_shared<StellarMessage>();
-                msg->type(CUSTOM_MESSAGE);
-                auto& cm = msg->customMessage();
-                cm.msgType = CUSTOM_EXPERIMENT_WORK;
-                cm.view = seq;
-                cm.data = it->second.data;
-                cm.blockHash = sha256(cm.data);
-                peer->second->sendMessage(msg);
+            if (normalSendWork(leader, seq, it->second.data,
+                               sha256(it->second.data)))
                 it->second.forwarded = now;
-            }
         }
     }
     return false;
+}
+
+bool
+OverlayManagerImpl::normalSendWork(NodeID const& recipient, uint64_t seq,
+                                   std::string const& data, Hash const& digest)
+{
+    auto peers = getAuthenticatedPeers();
+    auto peer = peers.find(recipient);
+    if (peer == peers.end())
+        return false;
+    auto msg = std::make_shared<StellarMessage>();
+    msg->type(CUSTOM_MESSAGE);
+    auto& cm = msg->customMessage();
+    cm.msgType = CUSTOM_EXPERIMENT_WORK;
+    cm.view = seq;
+    cm.data = data;
+    cm.blockHash = digest;
+    peer->second->sendMessage(msg);
+    return true;
 }
 
 void
@@ -198,7 +206,24 @@ OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
                                       NodeID const& sender)
 {
     auto seq = cm.view;
-    if (!mNormalMembers.count(sender) || seq <= mNormalExecuted ||
+    if (!seq || !mNormalMembers.count(sender))
+        return;
+    // An empty Forget-IT work packet requests the input for a stalled
+    // instance. Reply only to the requesting replica, even after local commit.
+    if (FORGET_IT_MODE && cm.data.empty())
+    {
+        if (mApp.getConfig().SEND_CUSTOM_MESSAGE && cm.blockHash == Hash{})
+        {
+            auto slot = mNormalSlots.find(seq);
+            if (slot != mNormalSlots.end() && slot->second.forget)
+            {
+                auto const& input = slot->second.forget->state().input;
+                normalSendWork(sender, seq, input, sha256(input));
+            }
+        }
+        return;
+    }
+    if (seq <= mNormalExecuted ||
         seq - mNormalExecuted > NORMAL_PATH_WINDOW ||
         mNormalWork.count(seq))
         return;
@@ -257,10 +282,9 @@ OverlayManagerImpl::normalProp()
         }
         else
         {
-            // Give replicas their instance input even if the designated
-            // proposer crashes before sending PREPARE. No reply is needed.
+            // The scheduled proposer distributes the batch in its native PREPARE.
             if (!(normalLeader(seq) == *mNormalLeader))
-                normalSend(CUSTOM_EXPERIMENT_WORK, seq, digest, data);
+                normalSendWork(normalLeader(seq), seq, data, digest);
             startForgetIT(seq, data);
         }
         normalAdvance(seq);

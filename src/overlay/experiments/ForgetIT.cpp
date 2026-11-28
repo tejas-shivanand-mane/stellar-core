@@ -152,17 +152,27 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
     auto& slot = mNormalSlots[seq];
     if (!slot.forget)
     {
-        // For remote proposers the ingress supplies input independently.
-        // Their PREPARE can arrive first over a different peer connection.
-        if (mNormalLeader && sender == *mNormalLeader &&
-            sender == normalLeader(seq) &&
-            msg.kind == Forget::Prepare && msg.view == 1 &&
-            msg.value.tag == Forget::Value::Data &&
-            msg.guard.tag == Forget::Value::Bottom)
+        // Normally the scheduled leader supplies the input in PREPARE. A
+        // full-value vote from the ingress can also arrive first (e.g. a
+        // replica saw batch 2's PREPARE before it learned batch 1's schedule).
+        // Supplying input casts no vote. The native engine checks all evidence.
+        bool proposal = msg.kind == Forget::Prepare &&
+                        sender == normalLeader(seq) &&
+                        msg.guard.tag == Forget::Value::Bottom;
+        bool ingressVote =
+            mNormalLeader && sender == *mNormalLeader &&
+            !(normalLeader(seq) == mApp.getConfig().NODE_SEED.getPublicKey()) &&
+            ((msg.kind == Forget::Vote1 && msg.guard.tag == Forget::Value::Bottom) ||
+             (msg.kind == Forget::Vote2 && msg.guard.tag == Forget::Value::Safe));
+        if (mNormalLeader && !mApp.getConfig().SEND_CUSTOM_MESSAGE &&
+            msg.view == 1 && msg.value.tag == Forget::Value::Data &&
+            (proposal || ingressVote))
             startForgetIT(seq, msg.value.data);
         else
         {
             // Votes can overtake the initial proposal across TCP connections.
+            if (slot.forgetEarly.empty())
+                slot.forgetInputRetryAt = forgetNow() + FORGET_IT_DELTA_MS;
             auto same = [&](auto const& p) {
                 return p.first == sender && p.second == msg;
             };
@@ -212,9 +222,21 @@ OverlayManagerImpl::tickForgetIT()
                   mNormalExecuted, retired, mNormalSlots.size());
     auto now = forgetNow();
     std::vector<uint64_t> instances;
-    for (auto const& slot : mNormalSlots)
-        if (slot.second.forget)
-            instances.push_back(slot.first);
+    for (auto& [seq, slot] : mNormalSlots)
+    {
+        if (slot.forget)
+            instances.push_back(seq);
+        else if (seq == mNormalExecuted + 1 && mNormalLeader &&
+                 !mApp.getConfig().SEND_CUSTOM_MESSAGE &&
+                 !slot.forgetEarly.empty() && now >= slot.forgetInputRetryAt)
+        {
+            // A silent proposer may never send PREPARE. Buffered native
+            // traffic (including the ingress's timeout vote) identifies the
+            // instance. Fetch its input and then use ordinary view change.
+            slot.forgetInputRetryAt = now + FORGET_IT_DELTA_MS;
+            normalSendWork(*mNormalLeader, seq, {}, {});
+        }
+    }
     for (auto seq : instances)
     {
         auto it = mNormalSlots.find(seq);
