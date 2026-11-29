@@ -57,7 +57,9 @@ template <typename Node, typename Hash> class ShabdizConsensus
         Committed,
         Wish,
         GetBlock,
-        BlockData
+        BlockData,
+        LeaderPool,
+        PoolReady
     };
     enum class MemoryExperiment { None, DropVotes, PausePruning };
     struct Message
@@ -69,6 +71,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         std::vector<Node> dependencies; // empty or one process identity
         std::vector<Node> selected;     // slow proposal's P
         std::optional<Block> block;
+        View epoch = 0; // committed roster block that opened this schedule
     };
     struct Outgoing
     {
@@ -119,8 +122,18 @@ template <typename Node, typename Hash> class ShabdizConsensus
     std::map<View, ViewState> mViews;
     std::map<Node, Pair> mReports;
     std::map<Node, View> mWishes;
-    // Transport observations affect leader eligibility only. The owner of a
-    // view number and the set of replicas allowed to vote never change.
+    // A roster block terminates its epoch. Only its committed descendants in
+    // the new epoch can extend it. Voters and quorum sizes are always fixed.
+    View mEpoch = 0;
+    std::vector<Node> mLeaders;
+    std::set<Node> mExcluded;
+    std::map<Node, std::string> mPoolReports;
+    std::string mDesiredPool;
+    bool mProposePool = false;
+    std::optional<Block> mNewPool;
+    std::set<Node> mReady;
+    std::map<View, Hash> mClosedPools; // at most one entry per permanent removal
+    std::map<Node, std::deque<Message>> mEpochInbox;
     std::set<Node> mUnavailableLeaders;
     std::map<View, std::vector<std::pair<Node, Message>>> mFuture;
     std::deque<std::pair<Node, Message>> mInbox;
@@ -169,11 +182,12 @@ template <typename Node, typename Hash> class ShabdizConsensus
         return m;
     }
     void
-    emit(Message const& m, std::optional<Node> to = {})
+    emit(Message m, std::optional<Node> to = {})
     {
-        mOutgoing.push_back({m, to});
+        m.epoch = mEpoch;
         if (!to || *to == mSelf)
             mInbox.emplace_back(mSelf, m);
+        mOutgoing.push_back({std::move(m), to});
     }
     std::optional<Block>
     block(Hash const& h)
@@ -192,13 +206,100 @@ template <typename Node, typename Hash> class ShabdizConsensus
             return true;
         auto const& b = *m.block;
         if (!b.view || b.hash == mGenesis || b.hash == b.parent ||
-            !(m.value == Pair{b.view, b.hash}) || !mValidate(b.data) ||
+            !(m.value == Pair{b.view, b.hash}) || !validPayload(b.data) ||
             mDigest(b.view, b.parent, b.data) != b.hash)
             return false;
         mWrite(b);
         mMissing.erase(b.hash);
         mReportsDirty = true;
         return true;
+    }
+    bool
+    validPayload(std::string const& data) const
+    {
+        if (!isLeaderPoolBlock(data))
+            return mValidate(data);
+        if (mFastPathOnly || data.size() == 1 || data.size() - 1 > mF)
+            return false;
+        int prev = -1;
+        for (size_t i = 1; i < data.size(); ++i)
+        {
+            auto index = static_cast<unsigned char>(data[i]);
+            if (index >= mMembers.size() || index <= prev)
+                return false;
+            prev = index;
+        }
+        return true;
+    }
+    // Workload batches start with a decimal transaction ID. Reserve a NUL
+    // prefix for a canonical list of fixed-membership indices to remove.
+    std::string
+    poolPayload(std::set<Node> const& excluded) const
+    {
+        std::string data(1, '\0');
+        for (auto const& n : excluded)
+        {
+            auto pos = std::lower_bound(mMembers.begin(), mMembers.end(), n);
+            data.push_back(static_cast<char>(pos - mMembers.begin()));
+        }
+        return data;
+    }
+    void
+    reportPool()
+    {
+        auto m = message(Kind::LeaderPool, 0);
+        m.selected.assign(mUnavailableLeaders.begin(), mUnavailableLeaders.end());
+        emit(m);
+    }
+    std::optional<std::string>
+    proposalData(Pair const& parent)
+    {
+        if (mProposePool && !mNewPool && mCommitted.view)
+            return mDesiredPool;
+        return mTakeData(parent.hash);
+    }
+    void
+    installPool()
+    {
+        auto boundary = std::move(*mNewPool);
+        mNewPool.reset();
+        mReady.clear();
+        mClosedPools.emplace(boundary.view, boundary.hash);
+        Node previousLeader = leader(boundary.view);
+        mEpoch = boundary.view;
+        // Removal is permanent for this run, including after reconnect.
+        for (size_t i = 1; i < boundary.data.size(); ++i)
+            mExcluded.insert(mMembers[static_cast<unsigned char>(boundary.data[i])]);
+        mLeaders.clear();
+        for (auto const& n : mMembers)
+            if (!mExcluded.count(n))
+                mLeaders.push_back(n);
+        // Continue in member order immediately after the boundary proposer.
+        auto next =
+            std::upper_bound(mLeaders.begin(), mLeaders.end(), previousLeader);
+        std::rotate(mLeaders.begin(), next, mLeaders.end());
+        mPoolReports.clear();
+        mProposePool = false;
+        mViews.clear();
+        mFuture.clear();
+        mWishes.clear();
+        mMissing.clear();
+        mPS.clear();
+        mPS.insert(mCommitted);
+        mPrepared = mCommitted;
+        mView = mConfirmed = mHighestWish = mCommitted.view;
+        ++mTimerGeneration;
+        enter(mView + 1);
+        for (auto& [sender, packets] : mEpochInbox)
+            for (auto& packet : packets)
+                if (packet.epoch == mEpoch)
+                    mInbox.emplace_back(sender, std::move(packet));
+        mEpochInbox.clear();
+        for (auto const& n : mExcluded)
+            mUnavailableLeaders.erase(n);
+        mDesiredPool = poolPayload(mUnavailableLeaders);
+        if (!mUnavailableLeaders.empty())
+            reportPool();
     }
     bool
     targetBlock(Pair const& p)
@@ -295,8 +396,12 @@ template <typename Node, typename Hash> class ShabdizConsensus
     nextEligibleView(View slot) const
     {
         View next = slot;
-        while (mUnavailableLeaders.count(leader(next)))
+        if (mUnavailableLeaders.empty())
+            return next;
+        for (size_t i = 0; i < mLeaders.size(); ++i)
         {
+            if (!mUnavailableLeaders.count(leader(next)))
+                break;
             if (next == std::numeric_limits<View>::max())
                 return slot;
             ++next;
@@ -411,9 +516,26 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 validBlock(m);
             return;
         }
-        if (m.kind == Kind::Wish)
+        if (m.kind == Kind::PoolReady)
         {
-            processWish(sender, m.view);
+            // Announce only after local commit. A quorum ready to switch means
+            // at least f+1 correct replicas can help stragglers learn the block.
+            if (!m.value.view || (m.view && m.view != m.value.view))
+                return;
+            bool pending = mNewPool && mNewPool->view == m.value.view &&
+                           mNewPool->hash == m.value.hash;
+            if (pending)
+                mReady.insert(sender);
+            auto installed = mClosedPools.find(m.value.view);
+            if (m.view && !(sender == mSelf) &&
+                (pending || (installed != mClosedPools.end() &&
+                             installed->second == m.value.hash)))
+                emit(message(Kind::PoolReady, 0, m.value), sender);
+            if (m.value.view > mReports[sender].view)
+            {
+                mReports[sender] = m.value;
+                mReportsDirty = true;
+            }
             return;
         }
         if (m.kind == Kind::Committed)
@@ -423,6 +545,47 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 mReports[sender] = m.value;
                 mReportsDirty = true;
             }
+            return;
+        }
+        if (m.epoch != mEpoch)
+        {
+            // A peer may commit the boundary first. Retain bounded, distinct
+            // early messages until the local commit; a tag never installs a pool.
+            if (m.epoch > mEpoch && m.view > m.epoch)
+            {
+                auto& q = mEpochInbox[sender];
+                if (q.size() < 2 * mMembers.size() + 16 &&
+                    std::none_of(q.begin(), q.end(), [&](Message const& x) {
+                        return x.epoch == m.epoch && x.view == m.view &&
+                               x.kind == m.kind && x.value == m.value &&
+                               x.origin == m.origin && x.dependencies == m.dependencies &&
+                               x.selected == m.selected;
+                    }))
+                    q.push_back(m);
+            }
+            return;
+        }
+        if (m.kind == Kind::LeaderPool)
+        {
+            if (m.selected.size() > mF ||
+                !std::is_sorted(m.selected.begin(), m.selected.end()) ||
+                std::adjacent_find(m.selected.begin(), m.selected.end()) != m.selected.end() ||
+                std::any_of(m.selected.begin(), m.selected.end(),
+                            [&](Node const& n) { return !member(n) || n == sender; }))
+                return;
+            mPoolReports[sender] =
+                poolPayload({m.selected.begin(), m.selected.end()});
+            size_t matching = std::count_if(
+                mPoolReports.begin(), mPoolReports.end(),
+                [&](auto const& p) { return p.second == mDesiredPool; });
+            mProposePool = !mUnavailableLeaders.empty() && matching >= mQuorum;
+            return;
+        }
+        if (m.view <= mEpoch)
+            return;
+        if (m.kind == Kind::Wish)
+        {
+            processWish(sender, m.view);
             return;
         }
         if (m.view > mView)
@@ -606,7 +769,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 changed = true;
                 emit(message(Kind::Collect, v));
             }
-            else if (auto data = mTakeData(mPrepared.hash))
+            else if (auto data = proposalData(mPrepared))
             {
                 Block b{v, mDigest(v, mPrepared.hash, *data), mPrepared.hash,
                         *data};
@@ -621,7 +784,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
             s.slowPlan && s.slowPlan->first.view < v &&
             targetBlock(s.slowPlan->first))
         {
-            if (auto data = mTakeData(s.slowPlan->first.hash))
+            if (auto data = proposalData(s.slowPlan->first))
             {
                 Block b{v, mDigest(v, s.slowPlan->first.hash, *data),
                         s.slowPlan->first.hash, *data};
@@ -645,6 +808,9 @@ template <typename Node, typename Hash> class ShabdizConsensus
             else if (auto best = maximum(s, p.selected))
                 acceptable = best->view < v && b.parent == best->hash &&
                              supported(s, p.selected, *best);
+            if (isLeaderPoolBlock(b.data) &&
+                (b.data != mDesiredPool || b.data.size() - 1 >= mLeaders.size()))
+                acceptable = false;
             if (acceptable)
             {
                 s.prepareSent = b.hash;
@@ -658,7 +824,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     bool
     commitChain(Pair const& target)
     {
-        if (target.view <= mCommitted.view)
+        if (mNewPool || target.view <= mCommitted.view)
             return false;
         std::vector<Block> chain;
         auto b = block(target.hash);
@@ -675,8 +841,18 @@ template <typename Node, typename Hash> class ShabdizConsensus
             b = std::move(parent);
         }
         for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        {
             mExecuted.push_back(*it);
-        mCommitted = target;
+            mCommitted = {it->view, it->hash};
+            if (isLeaderPoolBlock(it->data))
+            {
+                // Old-epoch descendants can certify this boundary during
+                // recovery. Never execute or report that speculative suffix.
+                mNewPool = *it;
+                emit(message(Kind::PoolReady, it->view, mCommitted));
+                break;
+            }
+        }
         if (!mFastPathOnly)
         {
             emit(message(Kind::Committed, 0, mCommitted));
@@ -767,6 +943,11 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 if (!mFastPathOnly)
                 {
                     changed |= catchUp();
+                    if (mNewPool && mReady.size() >= mQuorum)
+                    {
+                        installPool();
+                        continue;
+                    }
                     wishPastUnavailableLeader();
                 }
                 if (mPrepared.view == mView &&
@@ -812,6 +993,10 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 mMembers.end() ||
             !member(mSelf))
             throw std::invalid_argument("Invalid Shabdiz membership");
+        if (mMembers.size() > 256)
+            throw std::invalid_argument("Shabdiz supports up to 256 members");
+        mLeaders = mMembers;
+        mDesiredPool.assign(1, '\0');
         mF = (mMembers.size() - 1) / 3;
         // n-f equals 2f+1 for the paper's n=3f+1. For larger memberships,
         // it preserves quorum intersection >= f+1 and availability with f
@@ -826,7 +1011,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     Node const&
     leader(View v) const
     {
-        return mMembers[(v ? v - 1 : 0) % mMembers.size()];
+        return mLeaders[(v > mEpoch ? v - mEpoch - 1 : 0) % mLeaders.size()];
     }
     Node const&
     workLeader() const
@@ -844,9 +1029,13 @@ template <typename Node, typename Hash> class ShabdizConsensus
             std::any_of(unavailable.begin(), unavailable.end(),
                         [&](Node const& node) { return !member(node); }))
             unavailable.clear();
+        for (auto const& n : mExcluded)
+            unavailable.erase(n);
         if (mUnavailableLeaders == unavailable)
             return false;
         mUnavailableLeaders = std::move(unavailable);
+        mDesiredPool = poolPayload(mUnavailableLeaders);
+        reportPool();
         drive();
         return true;
     }
@@ -855,6 +1044,13 @@ template <typename Node, typename Hash> class ShabdizConsensus
     {
         return mUnavailableLeaders;
     }
+    static bool isLeaderPoolBlock(std::string const& data)
+    {
+        return !data.empty() && data.front() == '\0';
+    }
+    View leaderEpoch() const { return mEpoch; }
+    size_t proposerCount() const { return mLeaders.size(); }
+    std::set<Node> const& excludedProposers() const { return mExcluded; }
     void
     start()
     {
@@ -913,6 +1109,10 @@ template <typename Node, typename Hash> class ShabdizConsensus
     void
     retransmit()
     {
+        if (mNewPool)
+            emit(message(Kind::PoolReady, mNewPool->view, mCommitted));
+        if (!mFastPathOnly && !mUnavailableLeaders.empty())
+            reportPool();
         if (!mFastPathOnly && mCommitted.view)
             emit(message(Kind::Committed, 0, mCommitted));
         for (auto const& h : mMissing)

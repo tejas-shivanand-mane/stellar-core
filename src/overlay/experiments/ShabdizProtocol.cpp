@@ -26,7 +26,7 @@ using namespace experiment;
 using PaperShabdiz = ShabdizConsensus<NodeID, Hash>;
 namespace
 {
-constexpr uint32_t WIRE_VERSION = 1;
+constexpr uint32_t WIRE_VERSION = 2; // epoch-scoped consensus messages
 constexpr uint32_t WORK_BATCH = 100;
 constexpr size_t BLOCK_CACHE_SIZE = ShabdizArchive::Options{}.memoryBlocks;
 using Clock = std::chrono::steady_clock;
@@ -106,7 +106,7 @@ wireMessage(ShabdizPacket const& p)
 struct ShabdizRuntime
 {
     NodeID self;
-    std::set<NodeID> members;
+    std::set<NodeID> members, observedConnected;
     std::unique_ptr<PaperShabdiz> engine;
     // Bound both block and execution-marker history independently of recovery mode.
     ShabdizArchive archive{std::filesystem::path{},
@@ -121,7 +121,7 @@ struct ShabdizRuntime
     std::map<Hash, std::set<NodeID>> forwardedTo;
     Hash applied{};
     bool started = false, timerArmed = false, forced = false, pumping = false;
-    uint64_t generation = 0, forwardedView = 0;
+    uint64_t generation = 0, forwardedView = 0, forwardedEpoch = 0;
     uint64_t fastProposals = 0, slowProposals = 0, collects = 0, wishes = 0;
     bool newWork = false, retryWork = false;
     Clock::time_point deadline, retry;
@@ -306,6 +306,13 @@ OverlayManagerImpl::pumpPaperShabdiz()
             break;
         for (auto const& b : executed)
         {
+            if (PaperShabdiz::isLeaderPoolBlock(b.data))
+            {
+                r.applied = b.hash;
+                CLOG_INFO(Overlay, "[SHABDIZ ROSTER COMMITTED] view={} removed={} quorum={}",
+                          b.view, b.data.size() - 1, r.engine->quorum());
+                continue;
+            }
             auto id = sha256(b.data);
             size_t appliedTxns = 0;
             if (!r.executed(id))
@@ -342,7 +349,20 @@ OverlayManagerImpl::pumpPaperShabdiz()
         r.engine->workAvailable();
     }
     auto outgoing = r.engine->takeOutgoing();
-    bool forwardWork = r.newWork || r.forwardedView != r.engine->view();
+    if (r.forwardedEpoch != r.engine->leaderEpoch())
+    {
+        std::string excluded;
+        for (auto const& id : r.engine->excludedProposers())
+        {
+            if (!excluded.empty())
+                excluded += ",";
+            excluded += mApp.getConfig().toShortString(id);
+        }
+        CLOG_INFO(Overlay, "[SHABDIZ LEADER POOL] epoch={} eligible={} excluded={} quorum={}",
+                  r.engine->leaderEpoch(), r.engine->proposerCount(), excluded, r.engine->quorum());
+    }
+    bool forwardWork = r.newWork || r.forwardedView != r.engine->view() ||
+                       r.forwardedEpoch != r.engine->leaderEpoch();
     // Building the merged peer map copies one entry per connection. Most
     // individual votes need neither a broadcast nor any client forwarding.
     std::map<NodeID, Peer::pointer> peers;
@@ -377,6 +397,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
                       std::chrono::duration_cast<std::chrono::microseconds>(now).count());
         }
         auto msg = wireMessage(encode(out.message));
+        msg->customMessage().dependencyVp = out.message.epoch;
         // No flood-cache coalescing: votes from distinct authenticated senders
         // must remain distinct, even when their bytes are identical.
         for (auto const& peer : peers)
@@ -404,6 +425,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
     {
         r.newWork = false;
         r.forwardedView = r.engine->view();
+        r.forwardedEpoch = r.engine->leaderEpoch();
         auto const& leader = r.engine->workLeader();
         auto peer = peers.find(leader);
         if (!(leader == r.self) && peer != peers.end())
@@ -455,7 +477,11 @@ OverlayManagerImpl::tickPaperShabdiz()
     {
         size_t connected = 1;
         for (auto const& peer : getAuthenticatedPeers())
-            connected += r.members.count(peer.first);
+            if (r.members.count(peer.first))
+            {
+                ++connected;
+                r.observedConnected.insert(peer.first);
+            }
         // A fast-only run cannot recover lost startup proposals/votes. Wait
         // for every configured member; the runner also checks all replicas
         // before admitting client work. Full-protocol availability is unchanged.
@@ -535,21 +561,16 @@ OverlayManagerImpl::tickPaperShabdiz()
             auto const& outbound = getOutboundAuthenticatedPeers();
             std::set<NodeID> unavailable;
             for (auto const& id : r.members)
-                if (!(id == r.self) && !inbound.count(id) && !outbound.count(id))
-                    unavailable.insert(id);
-            if (r.engine->setUnavailableLeaders(std::move(unavailable)))
             {
-                std::string excluded;
-                for (auto const& id : r.engine->unavailableLeaders())
-                {
-                    if (!excluded.empty())
-                        excluded += ",";
-                    excluded += mApp.getConfig().toShortString(id);
-                }
-                CLOG_INFO(Overlay, "[SHABDIZ LEADER POOL] eligible={} excluded={} quorum={}",
-                          r.members.size() - r.engine->unavailableLeaders().size(),
-                          excluded.empty() ? "none" : excluded, r.engine->quorum());
+                if (id == r.self)
+                    continue;
+                if (inbound.count(id) || outbound.count(id))
+                    r.observedConnected.insert(id);
+                else if (r.observedConnected.count(id))
+                    unavailable.insert(id);
             }
+            // An initial connection still being established is not a crash.
+            r.engine->setUnavailableLeaders(std::move(unavailable));
         }
         r.engine->retransmit();
         r.newWork = true;
@@ -606,16 +627,18 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm,
     }
     else
     {
-        if (p.kind > static_cast<uint32_t>(PaperShabdiz::Kind::BlockData))
+        if (p.kind > static_cast<uint32_t>(PaperShabdiz::Kind::PoolReady))
             return;
         auto m = decode(p);
+        m.epoch = cm.dependencyVp;
         bool blockMessage = m.kind == PaperShabdiz::Kind::FastProposal ||
                             m.kind == PaperShabdiz::Kind::SlowProposal ||
                             m.kind == PaperShabdiz::Kind::BlockData;
         if (m.block.has_value() != blockMessage ||
             (!blockMessage && !p.data.empty()) ||
             (m.kind != PaperShabdiz::Kind::Ready && !m.dependencies.empty()) ||
-            (m.kind != PaperShabdiz::Kind::SlowProposal && !m.selected.empty()))
+            (m.kind != PaperShabdiz::Kind::SlowProposal &&
+             m.kind != PaperShabdiz::Kind::LeaderPool && !m.selected.empty()))
             return;
         r.engine->receive(sender, m);
     }

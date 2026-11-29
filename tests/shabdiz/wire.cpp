@@ -6,7 +6,7 @@ int
 main()
 {
     stellar::ShabdizPacket p{};
-    p.wireVersion = 1;
+    p.wireVersion = 2;
     p.kind = 1;
     p.view = 42;
     p.blockView = 42;
@@ -21,10 +21,12 @@ main()
     assert(bytes.size() <= 100000);
     stellar::CustomMessage cm{};
     cm.msgType = stellar::CUSTOM_SHABDIZ_PAPER;
+    cm.dependencyVp = 19; // committed proposer schedule for this packet
     cm.data.assign(reinterpret_cast<char const*>(bytes.data()), bytes.size());
     auto envelope = xdr::xdr_to_opaque(cm);
     stellar::CustomMessage copy{};
     xdr::xdr_from_opaque(envelope, copy);
+    assert(copy.dependencyVp == 19);
     std::vector<char> payload(copy.data.begin(), copy.data.end());
     stellar::ShabdizPacket decoded{};
     xdr::xdr_from_opaque(payload, decoded);

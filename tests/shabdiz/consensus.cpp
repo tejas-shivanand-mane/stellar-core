@@ -408,7 +408,7 @@ leaderEligibility()
     f.e.setUnavailableLeaders({0});
     assert(f.e.workLeader() == 1);
     auto out = f.e.takeOutgoing();
-    assert(count(out, Kind::Wish) == 1 && out.front().message.view == 2);
+    assert(count(out, Kind::Wish) == 1 && out.back().message.view == 2);
     f.e.receive(1, msg(Kind::Wish, 2));
     f.e.receive(1, msg(Kind::Wish, 2));
     assert(f.e.view() == 1); // self plus one distinct sender is not a quorum
@@ -428,11 +428,61 @@ leaderEligibility()
 }
 
 void
+permanentExclusion()
+{
+    Fixture f;
+    f.e.setUnavailableLeaders({2});
+    auto boundary = f.add(1, "g", std::string{'\0', 2});
+    f.e.receive(0, proposal(boundary));
+    f.vote(Kind::Prepare, boundary, {0, 1});
+    assert(f.e.prepared().hash == boundary.hash);
+
+    // A descendant in the old schedule can certify the boundary during
+    // recovery. The application must never execute that speculative suffix.
+    auto speculative = f.add(2, boundary.hash);
+    f.vote(Kind::Commit, speculative, {0, 1, 3});
+    auto executed = f.e.takeExecuted();
+    assert(executed.size() == 1 && executed.front().hash == boundary.hash);
+    assert(f.e.leaderEpoch() == 0);
+    auto ready = msg(Kind::PoolReady, 1, {1, boundary.hash});
+    f.e.receive(0, ready);
+    f.e.receive(0, ready);
+    f.e.receive(1, msg(Kind::PoolReady, 1, {1, "other"}));
+    assert(f.e.leaderEpoch() == 0);
+    f.e.receive(1, ready);
+    assert(f.e.leaderEpoch() == 1 && f.e.quorum() == 3);
+
+    f.e.setUnavailableLeaders({}); // replica 2 reconnects
+    assert(f.e.excludedProposers() == std::set<int>{2});
+    for (uint64_t v = 2; v < 14; v += 3)
+        assert(f.e.leader(v) == 1 && f.e.leader(v + 1) == 3 && f.e.leader(v + 2) == 0);
+    f.vote(Kind::Commit, speculative, {0, 1, 2});
+    assert(f.e.takeExecuted().empty()); // delayed votes from the old schedule
+    auto next = f.add(2, boundary.hash, "new-work");
+    f.e.takeOutgoing();
+    auto m = proposal(next);
+    m.epoch = 1;
+    f.e.receive(2, m);
+    assert(count(f.e.takeOutgoing(), Kind::Prepare) == 0); // the excluded sender cannot propose
+    f.e.receive(1, m);
+    assert(count(f.e.takeOutgoing(), Kind::Prepare) == 1);
+    for (Kind phase : {Kind::Prepare, Kind::Commit})
+    {
+        auto vote = msg(phase, 2, {2, next.hash});
+        vote.epoch = 1;
+        f.e.receive(0, vote);
+        f.e.receive(2, vote); // a returning replica can still vote
+    }
+    assert(f.e.committed().hash == next.hash);
+}
+
+void
 network(int n, int absent, unsigned seed, bool forceSlow, bool loseOldVotes,
         bool routedWork = false, bool fastPathOnly = false,
         size_t memoryBlocks = 0, uint64_t limit = 8,
         std::vector<uint64_t> crashAfter = {}, bool skipDisconnected = false,
-        std::vector<int> crashOrder = {}, uint64_t scheduledRounds = 0)
+        std::vector<int> crashOrder = {}, uint64_t scheduledRounds = 0,
+        uint64_t reconnectAt = 0)
 {
     struct Delivery
     {
@@ -450,10 +500,15 @@ network(int n, int absent, unsigned seed, bool forceSlow, bool loseOldVotes,
     std::vector<Delivery> pending;
     std::vector<std::set<uint64_t>> availableWork(n);
     std::set<int> offline(members.begin(), members.begin() + absent);
+    std::set<int> crashed;
+    bool reconnected = false;
     std::set<uint64_t> windowProposals;
+    using Slot = std::pair<uint64_t, uint64_t>; // epoch, view
+    std::map<Slot, std::set<int>> fastProposers;
+    std::set<Slot> recovery;
     constexpr uint64_t firstView = 7;
     size_t injected = 0;
-    uint64_t forwardedView = 0;
+    uint64_t forwardedView = 0, forwardedEpoch = 0;
     std::mt19937 rng(seed);
     for (int i = absent; i < n; ++i)
     {
@@ -492,9 +547,12 @@ network(int n, int absent, unsigned seed, bool forceSlow, bool loseOldVotes,
         // Only the ingress (last member) owns requests. Supply work to the
         // current leader, not every replica. Retry routing after view changes,
         // including when the old leader is one of the absent members.
-        if (routedWork && id == n - 1 && forwardedView != engines[id]->view())
+        if (routedWork && id == n - 1 &&
+            (forwardedView != engines[id]->view() ||
+             forwardedEpoch != engines[id]->leaderEpoch()))
         {
             forwardedView = engines[id]->view();
+            forwardedEpoch = engines[id]->leaderEpoch();
             int leader = engines[id]->workLeader();
             if (leader == id)
             {
@@ -509,6 +567,15 @@ network(int n, int absent, unsigned seed, bool forceSlow, bool loseOldVotes,
         executed[id].insert(executed[id].end(), blocks.begin(), blocks.end());
         for (auto const& o : engines[id]->takeOutgoing())
         {
+            if (skipDisconnected)
+            {
+                Slot slot{o.message.epoch, o.message.view};
+                if (o.message.kind == Kind::FastProposal)
+                    fastProposers[slot].insert(id);
+                if (o.message.kind == Kind::Wish || o.message.kind == Kind::Collect ||
+                    o.message.kind == Kind::SlowProposal)
+                    recovery.insert(slot);
+            }
             if (scheduledRounds && (o.message.kind == Kind::FastProposal ||
                                     o.message.kind == Kind::SlowProposal))
             {
@@ -552,7 +619,19 @@ network(int n, int absent, unsigned seed, bool forceSlow, bool loseOldVotes,
                                                 : crashOrder.at(injected);
                 assert(victim < n - 1 && !offline.count(victim));
                 offline.insert(victim);
+                crashed.insert(victim);
                 ++injected;
+            }
+            if (reconnectAt && !reconnected &&
+                engines.back()->committed().view >= reconnectAt)
+            {
+                // Resume the actual stopped engines, including one several
+                // schedule changes behind. They must learn every exclusion.
+                assert(injected == crashAfter.size());
+                offline.clear();
+                reconnected = true;
+                for (int i : crashed)
+                    engines[i]->setUnavailableLeaders({});
             }
             if (skipDisconnected && !offline.count(d.to))
             {
@@ -599,10 +678,38 @@ network(int n, int absent, unsigned seed, bool forceSlow, bool loseOldVotes,
     }
     assert(windowProposals.size() == scheduledRounds);
     assert(injected == crashAfter.size());
+    assert(reconnected == (reconnectAt != 0));
     for (int i = absent; i < n; ++i)
     {
         if (offline.count(i))
             continue;
+        if (skipDisconnected)
+        {
+            auto& engine = *engines[i];
+            auto epoch = engine.leaderEpoch();
+            assert(epoch == engines.back()->leaderEpoch());
+            assert(engine.excludedProposers() == crashed);
+            auto survivors = members.size() - crashed.size();
+            assert(engine.proposerCount() == survivors && engine.quorum() == 7);
+            engine.setUnavailableLeaders({}); // every connection appears healthy again
+            for (auto start : {limit - 2 * survivors + 1, limit - survivors + 1})
+            {
+                assert(start > epoch);
+                std::set<int> lap;
+                for (auto v = start; v < start + survivors; ++v)
+                {
+                    int owner = engine.leader(v);
+                    assert(!crashed.count(owner) && lap.insert(owner).second);
+                    Slot slot{epoch, v};
+                    assert(fastProposers.at(slot) == std::set<int>{owner});
+                    assert(!recovery.count(slot));
+                    assert(std::any_of(executed[i].begin(), executed[i].end(),
+                                       [v](Block const& b) {
+                                           return b.view == v && !Engine::isLeaderPoolBlock(b.data);
+                                       }));
+                }
+            }
+        }
         if (engines[i]->committed().view < limit)
             std::cerr << "stalled n=" << n << " absent=" << absent
                       << " seed=" << seed << " slow=" << forceSlow
@@ -674,6 +781,7 @@ main()
     assert(stellar::shabdizViewTimeout(15690) > stalled);
     assert(stellar::shabdizViewTimeout(UINT64_MAX) > stalled);
     leaderEligibility();
+    permanentExclusion();
     firstVoteCounts();
     fastPathOnlyBoundaries();
     fastPipeline();
@@ -705,6 +813,9 @@ main()
                 true, victims);
         ++schedules;
     }
+    network(10, 0, 13, false, false, true, false, 100, 80, {7, 18, 29},
+            true, {4, 5, 6}, 50);
+    ++schedules;
     network(48, 0, 1, false, false);
     network(48, 15, 2, true, false);
     schedules += 2;
