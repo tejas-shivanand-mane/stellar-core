@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <numeric>
 #include <cstring>
+#include <cerrno>
 #include <atomic>
 #include <memory>
 #include <sys/socket.h>
@@ -476,12 +477,20 @@ struct ClientWorker
             {
                 uint64_t ackNet = 0;
 
-                int n = recv(fd, &ackNet, 8, MSG_WAITALL);
-
-                if (n <= 0)
+                auto bytes = reinterpret_cast<char*>(&ackNet);
+                size_t received = 0;
+                while (received < sizeof(ackNet))
                 {
-                    break;
+                    auto n = recv(fd, bytes + received, sizeof(ackNet) - received,
+                                  MSG_WAITALL);
+                    if (n < 0 && errno == EINTR)
+                        continue;
+                    if (n <= 0)
+                        break;
+                    received += n;
                 }
+                if (received != sizeof(ackNet))
+                    break;
 
                 onAck(be64toh(ackNet));
             }

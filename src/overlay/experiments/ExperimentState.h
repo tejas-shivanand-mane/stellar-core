@@ -4,6 +4,7 @@
 #include "crypto/KeyUtils.h"
 #include "overlay/CustomProtocolTypes.h"
 #include "overlay/Peer.h"
+#include "overlay/experiments/ClientAckStream.h"
 #include "overlay/experiments/ExperimentConfig.h"
 #include <chrono>
 #include <map>
@@ -89,12 +90,6 @@ struct BlockKeyHash
         size_t h2 = std::hash<std::string>()(binToHex(k.blockHash));
         return h1 ^ (h2 << 1);
     }
-};
-
-struct ClientAck
-{
-    uint64_t batchId;
-    int clientFd;
 };
 
 struct NodeIDHash

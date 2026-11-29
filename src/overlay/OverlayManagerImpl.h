@@ -111,7 +111,7 @@ class OverlayManagerImpl : public OverlayManager
     void initializePaperShabdiz();
     void tickPaperShabdiz();
     void pumpPaperShabdiz();
-    void receivePaperShabdiz(CustomMessage const& msg, NodeID const& sender);
+    void receivePaperShabdiz(CustomMessage const& msg, Peer& peer);
     std::shared_ptr<ShabdizRuntime> mPaperShabdiz;
     std::unique_ptr<VirtualTimer> mPaperShabdizTimer;
     void initializeNormalPath();

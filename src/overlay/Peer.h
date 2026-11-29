@@ -91,6 +91,7 @@ class Peer : public std::enable_shared_from_this<Peer>,
         std::chrono::seconds(300);
 
     typedef std::shared_ptr<Peer> pointer;
+    bool supportsShabdizCompactVotes = false; // per authenticated connection
     ForgetITWire forgetWire; // accessed on the overlay main thread
 
     enum PeerState

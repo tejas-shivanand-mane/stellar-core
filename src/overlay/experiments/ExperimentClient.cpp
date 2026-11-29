@@ -21,8 +21,11 @@ namespace stellar
 using namespace experiment;
 
 static int g_clientListenerFd = -1;
-static std::vector<int> g_clientFds;
-static std::mutex g_clientFdsMutex;
+struct PendingClientRequest
+{
+    ClientAck ack;
+    CustomTransaction txn;
+};
 
 static std::atomic<bool> g_propPending{false};
 static std::mutex g_clientRequestMutex;
@@ -69,13 +72,9 @@ OverlayManagerImpl::startClientListener(int port)
 
             CLOG_INFO(Overlay, "Client connected fd={}", clientFd);
 
-            {
-                std::lock_guard<std::mutex> lock(g_clientFdsMutex);
-                g_clientFds.push_back(clientFd);
-            }
-
+            auto connection = std::make_shared<ClientAckStream>(clientFd);
             // One thread per client connection
-            std::thread([this, clientFd]() {
+            std::thread([this, clientFd, connection]() {
                 while (true)
                 {
                     // Read 4-byte length prefix
@@ -142,11 +141,8 @@ OverlayManagerImpl::startClientListener(int port)
 
                         if (op == "READ")
                         {
-                            uint64_t ackNet = htobe64(requestId);
-
-                            ssize_t sent =
-                                send(clientFd, &ackNet, 8, MSG_NOSIGNAL);
-                            if (sent != 8)
+                            uint64_t ackNet = xdr::swap64le(requestId);
+                            if (!connection->sendNetworkIds(&ackNet, 1))
                             {
                                 CLOG_WARNING(Overlay,
                                              "[CLIENT READ ACK FAILED] "
@@ -166,10 +162,8 @@ OverlayManagerImpl::startClientListener(int port)
 
                     size_t queueSize = 0;
                     {
-                        PendingClientRequest pending;
-                        pending.requestId = requestId;
-                        pending.clientFd = clientFd;
-                        pending.txn = std::move(txn);
+                        PendingClientRequest pending{{requestId, connection},
+                                                     std::move(txn)};
 
                         std::lock_guard<std::mutex> lock(g_clientRequestMutex);
                         g_clientRequestQueue.push(std::move(pending));
@@ -200,12 +194,6 @@ OverlayManagerImpl::startClientListener(int port)
                 }
 
                 CLOG_INFO(Overlay, "Client disconnected fd={}", clientFd);
-                close(clientFd);
-
-                std::lock_guard<std::mutex> lock(g_clientFdsMutex);
-                g_clientFds.erase(std::remove(g_clientFds.begin(),
-                                              g_clientFds.end(), clientFd),
-                                  g_clientFds.end());
             }).detach();
         }
     }).detach();
@@ -224,15 +212,16 @@ ackClientBatchesForBlock(uint64_t view, Hash const& blockHash)
         return;
     }
 
-    for (auto const& ack : it->second)
-    {
-        uint64_t ackNet = htobe64(ack.batchId);
-        send(ack.clientFd, &ackNet, 8, MSG_NOSIGNAL);
+    auto failed = sendCommittedAcks(it->second);
+    if (failed)
+        CLOG_WARNING(Overlay, "[CLIENT ACK FAILED] connections={} block={} view={}",
+                     failed, hexAbbrev(blockHash), view);
 
-        CLOG_DEBUG(Overlay, "[CLIENT ACK] batchId={} fd={} block={} view={}",
-                   ack.batchId, ack.clientFd, hexAbbrev(blockHash), view);
-    }
-
+    if (Logging::logDebug("Overlay"))
+        for (auto const& ack : it->second)
+            if (auto stream = ack.connection.lock())
+                CLOG_DEBUG(Overlay, "[CLIENT ACK] batchId={} fd={} block={} view={}",
+                           ack.batchId, stream->fd(), hexAbbrev(blockHash), view);
     g_blockClientAcks.erase(it);
 }
 
@@ -262,7 +251,7 @@ tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& clientAcks)
         g_clientRequestQueue.pop();
 
         batch.transactions.push_back(std::move(pending.txn));
-        clientAcks.push_back(ClientAck{pending.requestId, pending.clientFd});
+        clientAcks.push_back(std::move(pending.ack));
     }
 
     return true;

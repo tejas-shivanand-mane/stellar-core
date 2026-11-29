@@ -453,7 +453,7 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
     if (paperShabdizEnabled())
     {
         if (type == CUSTOM_SHABDIZ_PAPER)
-            receivePaperShabdiz(stellarMsg.customMessage(), peer->getPeerID());
+            receivePaperShabdiz(stellarMsg.customMessage(), *peer);
         return;
     }
     if (type == CUSTOM_SHABDIZ_PAPER)

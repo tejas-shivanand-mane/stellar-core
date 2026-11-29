@@ -892,17 +892,20 @@ template <typename Node, typename Hash> class ShabdizConsensus
         if (!mReportsDirty)
             return false;
         mReportsDirty = false;
-        std::map<Pair, size_t> ancestors;
-        for (auto const& report : mReports)
+        // Each sender contributes one report. Walk a shared tip once and add
+        // its sender count to each ancestor, including ancestors of forks.
+        std::map<Pair, size_t> tips, ancestors;
+        for (auto const& [sender, tip] : mReports)
+            if (tip.view > mCommitted.view)
+                ++tips[tip];
+        for (auto const& [tip, senders] : tips)
         {
-            if (report.second.view <= mCommitted.view)
-                continue;
-            auto b = block(report.second.hash);
-            if (!b || b->view != report.second.view)
+            auto b = block(tip.hash);
+            if (!b || b->view != tip.view)
                 continue;
             while (b && b->view > mCommitted.view)
             {
-                ++ancestors[Pair{b->view, b->hash}];
+                ancestors[Pair{b->view, b->hash}] += senders;
                 auto parent = block(b->parent);
                 if (!parent || parent->view >= b->view)
                     break;

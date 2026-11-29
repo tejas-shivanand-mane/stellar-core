@@ -11,6 +11,7 @@
 #include "overlay/ShabdizBatch.h"
 #include "overlay/ShabdizConsensus.h"
 #include "overlay/ShabdizTimeout.h"
+#include "overlay/ShabdizVoteWire.h"
 #include "overlay/experiments/ExperimentState.h"
 #include "scp/LocalNode.h"
 #include "util/Logging.h"
@@ -96,6 +97,7 @@ wireMessage(ShabdizPacket const& p)
     msg->type(CUSTOM_MESSAGE);
     auto& cm = msg->customMessage();
     cm.msgType = CUSTOM_SHABDIZ_PAPER;
+    cm.vp = shabdiz_wire::COMPACT_VERSION;
     cm.view = p.view;
     cm.blockHash = p.blockHash;
     cm.data.assign(reinterpret_cast<char const*>(bytes.data()), bytes.size());
@@ -299,6 +301,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
         return;
     r.pumping = true;
     auto reset = gsl::finally([&r]() { r.pumping = false; });
+    std::vector<BlockKey> appliedAcks;
     for (;;)
     {
         auto executed = r.engine->takeExecuted();
@@ -329,7 +332,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
                     auto key = BlockKey{b.view, b.hash};
                     g_blockClientAcks[key] = std::move(acks->second);
                     r.localAcks.erase(acks);
-                    ackClientBatchesForBlock(b.view, b.hash);
+                    appliedAcks.push_back(key);
                 }
             }
             r.work.erase(id);
@@ -396,14 +399,30 @@ OverlayManagerImpl::pumpPaperShabdiz()
                       out.message.kind == PaperShabdiz::Kind::Collect ? "collect" : "proposal",
                       std::chrono::duration_cast<std::chrono::microseconds>(now).count());
         }
-        auto msg = wireMessage(encode(out.message));
-        msg->customMessage().dependencyVp = out.message.epoch;
-        // No flood-cache coalescing: votes from distinct authenticated senders
-        // must remain distinct, even when their bytes are identical.
-        for (auto const& peer : peers)
-            if (r.members.count(peer.first) &&
-                (!out.to || *out.to == peer.first))
-                peer.second->sendMessage(msg);
+        bool vote = shabdiz_wire::isVote(out.message.kind);
+        std::shared_ptr<StellarMessage> full, compact;
+        // Share each encoding across its recipients. Authentication still
+        // identifies the sender of each vote, including on a reconnected link.
+        for (auto const& [id, peer] : peers)
+        {
+            if (!r.members.count(id) || (out.to && !(*out.to == id)))
+                continue;
+            if (vote && peer->supportsShabdizCompactVotes)
+            {
+                if (!compact)
+                    compact = shabdiz_wire::compactVote(out.message);
+                peer->sendMessage(compact);
+            }
+            else
+            {
+                if (!full)
+                {
+                    full = wireMessage(encode(out.message));
+                    full->customMessage().dependencyVp = out.message.epoch;
+                }
+                peer->sendMessage(full);
+            }
+        }
     }
     if (r.timedFirstView && r.engine->committed().view >= r.timedFirstView + MAX_COLLECT_ATTEMPTS)
     {
@@ -448,6 +467,10 @@ OverlayManagerImpl::pumpPaperShabdiz()
             }
         r.retryWork = false;
     }
+    // Queue authorized consensus traffic and forward pending work before
+    // writing client sockets. Every block in appliedAcks was executed above.
+    for (auto const& key : appliedAcks)
+        ackClientBatchesForBlock(key.view, key.blockHash);
     if (!SHABDIZ_FAST_PATH_ONLY && r.generation != r.engine->timerGeneration())
     {
         r.generation = r.engine->timerGeneration();
@@ -596,13 +619,23 @@ OverlayManagerImpl::tickPaperShabdiz()
 }
 
 void
-OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm,
-                                        NodeID const& sender)
+OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer)
 {
     initializePaperShabdiz();
     auto& r = *mPaperShabdiz;
+    auto const& sender = peer.getPeerID();
     if (!r.members.count(sender))
         return;
+    if (cm.data.size() == shabdiz_wire::TAG_SIZE)
+    {
+        auto vote = shabdiz_wire::decodeVote(cm, sender);
+        if (!vote)
+            return;
+        peer.supportsShabdizCompactVotes = true;
+        r.engine->receive(sender, *vote);
+        pumpPaperShabdiz();
+        return;
+    }
     ShabdizPacket p;
     try
     {
@@ -642,6 +675,8 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm,
             return;
         r.engine->receive(sender, m);
     }
+    if (cm.vp == shabdiz_wire::COMPACT_VERSION)
+        peer.supportsShabdizCompactVotes = true;
     pumpPaperShabdiz();
 }
 } // namespace stellar
