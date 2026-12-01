@@ -185,8 +185,10 @@ OverlayManagerImpl::startClientListener(int port)
                         {
                             mApp.postOnMainThread(
                                 [this]() {
-                                    prop();
+                                    // This callback is now running. Let a batch that
+                                    // fills after its last queue check post another one.
                                     g_propPending.store(false);
+                                    prop();
                                 },
                                 "client-triggered server-batch prop");
                         }
