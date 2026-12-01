@@ -441,13 +441,15 @@ OverlayManagerImpl::pumpPaperShabdiz()
         CLOG_INFO(Overlay, "[SHABDIZ LEADER POOL] epoch={} eligible={} excluded={} quorum={}",
                   r.engine->leaderEpoch(), r.engine->proposerCount(), excluded, r.engine->quorum());
     }
-    // One prepared block can overlap one successor. With a deeper backlog,
-    // eager forwarding can preload a leader for its next turn in the rotation.
-    bool withinPipeline = !r.localAcks.empty() && r.localAcks.size() <= 2;
-    auto parent = withinPipeline ? r.engine->fastProposalParent() : std::nullopt;
+    // Forward-ahead assigns one batch to each known fast proposer, even if
+    // more batches are queued for later rotations.
+    bool hasLocalWork = !r.localAcks.empty();
+    bool targetFastLeader = hasLocalWork &&
+                            (SHABDIZ_FORWARD_AHEAD || r.localAcks.size() <= 2);
+    auto parent = targetFastLeader ? r.engine->fastProposalParent() : std::nullopt;
     // Collection can open in the same view. Reconsider a skipped batch as
     // soon as the fast parent changes, even without new client input.
-    auto votedParent = SHABDIZ_FORWARD_AHEAD && withinPipeline
+    auto votedParent = SHABDIZ_FORWARD_AHEAD && hasLocalWork
                            ? r.engine->votedParentForSuccessor() : std::nullopt;
     bool forwardWork = r.forwardedFastParent != parent || r.lastVotedParent != votedParent ||
                        r.newWork || r.forwardedView != r.engine->view() ||
@@ -559,8 +561,11 @@ OverlayManagerImpl::pumpPaperShabdiz()
         auto const& leader = r.engine->workLeader();
         auto peer = peers.find(leader);
         bool fast = parent.has_value() && !r.retryWork;
-        if (!(leader == r.self) && peer != peers.end() && !r.localAcks.empty() &&
-            !(fast && r.engine->votedForCurrentProposal()))
+        // A voted fast block can already be prepared while this view waits
+        // for its predecessor to commit. Its leader already has its payload.
+        bool currentHasProposal =
+            !r.retryWork && (votedParent || (parent && r.engine->votedForCurrentProposal()));
+        if (!(leader == r.self) && peer != peers.end() && hasLocalWork && !currentHasProposal)
         {
             // A fast proposer needs one new batch. Its prepared parent may
             // still be awaiting an ACK. Keep that batch and any later work at
