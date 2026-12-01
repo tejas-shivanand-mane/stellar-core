@@ -50,6 +50,7 @@
 #include "overlay/BanManager.h"
 #include "overlay/OverlayManager.h"
 #include "overlay/OverlayManagerImpl.h"
+#include "overlay/experiments/ExperimentConfig.h"
 #include "process/ProcessManager.h"
 #include "util/GlobalChecks.h"
 #include "util/LogSlowExecution.h"
@@ -69,6 +70,9 @@
 
 #include <Tracy.hpp>
 #include <fmt/format.h>
+#ifdef __linux__
+#include <pthread.h>
+#endif
 #include <optional>
 #include <set>
 #include <string>
@@ -191,6 +195,11 @@ ApplicationImpl::ApplicationImpl(VirtualClock& clock, Config const& cfg)
     {
         // Keep priority unchanged as overlay processes time-sensitive tasks
         mOverlayThread = std::thread{[this]() { mOverlayIOContext->run(); }};
+#ifdef __linux__
+        // Identify the reader in the opt-in Linux scheduler sample.
+        if (experiment::SHABDIZ_TRACE_AFTER_SEC)
+            pthread_setname_np(mOverlayThread->native_handle(), "shabdiz-overlay");
+#endif
         mThreadTypes[mOverlayThread->get_id()] = ThreadType::OVERLAY;
     }
 
