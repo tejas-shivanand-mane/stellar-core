@@ -111,7 +111,8 @@ class OverlayManagerImpl : public OverlayManager
     void initializePaperShabdiz();
     void tickPaperShabdiz();
     void pumpPaperShabdiz();
-    void receivePaperShabdiz(CustomMessage const& msg, Peer& peer);
+    void receivePaperShabdiz(CustomMessage const& msg, Peer& peer,
+                            std::chrono::steady_clock::time_point overlayReadyAt);
     std::shared_ptr<ShabdizRuntime> mPaperShabdiz;
     std::unique_ptr<VirtualTimer> mPaperShabdizTimer;
     void initializeNormalPath();
@@ -237,7 +238,8 @@ class OverlayManagerImpl : public OverlayManager
     void startClientListener(int port = experiment::CLIENT_PORT);
 
     void recvCustomMessage(StellarMessage const& stellarMsg,
-                           std::shared_ptr<Peer> peer) override;
+                           std::shared_ptr<Peer> peer,
+                           std::chrono::steady_clock::time_point overlayReadyAt = {}) override;
 
     void recvTransaction(TransactionFrameBasePtr transaction,
                          Peer::pointer peer, Hash const& index) override;

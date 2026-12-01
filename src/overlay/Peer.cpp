@@ -26,6 +26,7 @@
 #include "overlay/SurveyDataManager.h"
 #include "overlay/SurveyManager.h"
 #include "overlay/TxAdverts.h"
+#include "overlay/experiments/ExperimentConfig.h"
 #include "transactions/SignatureChecker.h"
 #include "transactions/TransactionBridge.h"
 #include "util/GlobalChecks.h"
@@ -1015,6 +1016,10 @@ Peer::recvAuthenticatedMessage(AuthenticatedMessage&& msg)
     auto msgTracker = std::make_shared<CapacityTrackedMessage>(
         shared_from_this(), msg.v0().message);
 
+    if (experiment::SHABDIZ_TRACE_AFTER_SEC && msg.v0().message.type() == CUSTOM_MESSAGE &&
+        msg.v0().message.customMessage().msgType == CUSTOM_SHABDIZ_PAPER)
+        msgTracker->shabdizOverlayReadyAt = std::chrono::steady_clock::now();
+
     std::string cat;
     Scheduler::ActionType type = Scheduler::ActionType::NORMAL_ACTION;
 
@@ -1222,7 +1227,8 @@ Peer::recvRawMessage(std::shared_ptr<CapacityTrackedMessage> msgTracker)
 
     case CUSTOM_MESSAGE:
     {
-        mAppConnector.getOverlayManager().recvCustomMessage(stellarMsg, shared_from_this());
+        mAppConnector.getOverlayManager().recvCustomMessage(
+            stellarMsg, shared_from_this(), msgTracker->shabdizOverlayReadyAt);
         break;
     }
 

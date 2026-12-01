@@ -17,6 +17,7 @@
 #include "util/ThreadAnnotations.h"
 #include "util/Timer.h"
 #include "xdrpp/message.h"
+#include <chrono>
 #include <medida/counter.h>
 
 namespace stellar
@@ -541,6 +542,8 @@ class CapacityTrackedMessage : private NonMovableOrCopyable
     std::unordered_map<Hash, TransactionFrameBasePtr> mTxsMap;
 
   public:
+    // Set by the overlay reader before posting a diagnostic Shabdiz message.
+    std::chrono::steady_clock::time_point shabdizOverlayReadyAt{};
     CapacityTrackedMessage(std::weak_ptr<Peer> peer, StellarMessage const& msg);
     StellarMessage const& getMessage() const;
     ~CapacityTrackedMessage();

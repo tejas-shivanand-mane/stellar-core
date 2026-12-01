@@ -438,7 +438,8 @@ OverlayManagerImpl::prop()
 
 void
 OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
-                                      Peer::pointer peer)
+                                      Peer::pointer peer,
+                                      std::chrono::steady_clock::time_point overlayReadyAt)
 {
 
     auto type = stellarMsg.customMessage().msgType;
@@ -453,7 +454,7 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
     if (paperShabdizEnabled())
     {
         if (type == CUSTOM_SHABDIZ_PAPER)
-            receivePaperShabdiz(stellarMsg.customMessage(), *peer);
+            receivePaperShabdiz(stellarMsg.customMessage(), *peer, overlayReadyAt);
         return;
     }
     if (type == CUSTOM_SHABDIZ_PAPER)

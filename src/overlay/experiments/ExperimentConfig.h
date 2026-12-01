@@ -263,6 +263,9 @@ inline const uint64_t FORGET_IT_DELTA_MS = detail::number(
 inline const int FORCE_COLLECT_AFTER_SEC = static_cast<int>(detail::number(
     "STELLAR_EXPERIMENT_FORCE_COLLECT_AFTER_SEC", defaults::FORCE_COLLECT_AFTER_SEC,
     0, std::numeric_limits<int>::max()));
+// Delay from the first application commit to a five-second diagnostic capture.
+inline const int SHABDIZ_TRACE_AFTER_SEC = static_cast<int>(detail::number(
+    "STELLAR_EXPERIMENT_SHABDIZ_TRACE_AFTER_SEC", 0, 0, 86400));
 inline const bool SHABDIZ_FAST_PATH_ONLY = detail::boolean(
     "STELLAR_EXPERIMENT_SHABDIZ_FAST_PATH_ONLY", defaults::SHABDIZ_FAST_PATH_ONLY);
 inline const YCSBWorkload currentWorkload = detail::workload();

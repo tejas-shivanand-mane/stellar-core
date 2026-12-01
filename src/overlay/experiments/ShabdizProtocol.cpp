@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 
 namespace stellar
@@ -41,6 +42,81 @@ unixMicros()
     auto epoch = std::chrono::system_clock::now().time_since_epoch();
     return std::chrono::duration_cast<std::chrono::microseconds>(epoch).count();
 }
+
+// Only the main thread records events. Delay formatting and file I/O until
+// after the sample, and bound memory even if the event rate exceeds capacity.
+struct ShabdizTrace
+{
+    static constexpr size_t MAX_EVENTS = 131072;
+    struct Event
+    {
+        int64_t unixUs, dispatchUs, handlerUs;
+        char const* stage;
+        uint32_t kind;
+        uint64_t view, localView, prepared, committed;
+        Hash hash;
+        NodeID peer;
+    };
+    Clock::time_point anchor{}, start{}, end{};
+    int64_t anchorUnixUs = 0;
+    size_t dropped = 0;
+    std::vector<Event> events;
+
+    void arm()
+    {
+        if (anchor != Clock::time_point{})
+            return;
+        anchor = Clock::now();
+        anchorUnixUs = unixMicros();
+        start = anchor + std::chrono::seconds(SHABDIZ_TRACE_AFTER_SEC);
+        end = start + std::chrono::seconds(5);
+        events.reserve(MAX_EVENTS);
+    }
+
+    static int64_t micros(Clock::duration d)
+    {
+        return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+    }
+
+    void record(PaperShabdiz const& engine, char const* stage, uint32_t kind,
+                uint64_t view, Hash const& hash, NodeID const& peer,
+                Clock::time_point ready = {}, Clock::time_point handler = {})
+    {
+        auto now = Clock::now();
+        if (now < start || now >= end)
+            return;
+        if (events.size() == MAX_EVENTS)
+        {
+            ++dropped;
+            return;
+        }
+        auto dispatchUs = ready == Clock::time_point{} ? -1 : micros(handler - ready);
+        auto handlerUs = handler == Clock::time_point{} ? -1 : micros(now - handler);
+        events.push_back({anchorUnixUs + micros(now - anchor), dispatchUs, handlerUs,
+                          stage, kind, view, engine.view(), engine.prepared().view,
+                          engine.committed().view, hash, peer});
+    }
+
+    void write(Config const& cfg) const
+    {
+        auto path = std::filesystem::path(cfg.LOG_FILE_PATH).parent_path() / "shabdiz-trace.tsv";
+        std::ofstream file(path);
+        file << "# self=" << cfg.toStrKey(cfg.NODE_SEED.getPublicKey(), true)
+             << " start_us=" << anchorUnixUs + micros(start - anchor)
+             << " end_us=" << anchorUnixUs + micros(end - anchor)
+             << " events=" << events.size() << " dropped=" << dropped << '\n';
+        file << "unix_us\tstage\tkind\tview\thash\tpeer\tlocal_view\tprepared\tcommitted"
+                "\tdispatch_us\thandler_us\n";
+        for (auto const& e : events)
+            file << e.unixUs << '\t' << e.stage << '\t' << e.kind << '\t' << e.view << '\t'
+                 << binToHex(e.hash) << '\t' << cfg.toStrKey(e.peer, true) << '\t'
+                 << e.localView << '\t' << e.prepared << '\t' << e.committed << '\t'
+                 << e.dispatchUs << '\t' << e.handlerUs << '\n';
+        file.close();
+        if (!file)
+            CLOG_WARNING(Overlay, "[SHABDIZ TRACE] write failed: {}", path.string());
+    }
+};
 
 Hash
 blockDigest(uint64_t view, Hash const& parent, std::string const& data)
@@ -110,6 +186,7 @@ struct ShabdizRuntime
     NodeID self;
     std::set<NodeID> members, observedConnected;
     std::unique_ptr<PaperShabdiz> engine;
+    std::unique_ptr<ShabdizTrace> trace;
     // Bound both block and execution-marker history independently of recovery mode.
     ShabdizArchive archive{std::filesystem::path{},
                            ShabdizArchive::Options{true, BLOCK_CACHE_SIZE}};
@@ -208,7 +285,11 @@ struct ShabdizRuntime
         {
             auto it = work.find(id);
             if (it != work.end() && !onBranch.count(id))
+            {
+                if (trace)
+                    trace->record(*engine, "select", WORK_BATCH, engine->view(), id, self);
                 return it->second;
+            }
         }
         return {};
     }
@@ -236,6 +317,8 @@ OverlayManagerImpl::initializePaperShabdiz()
     });
     if (r->members.size() < 4 || r->members.size() > 256)
         throw std::invalid_argument("Shabdiz requires 4..256 fixed members");
+    if (SHABDIZ_TRACE_AFTER_SEC)
+        r->trace = std::make_unique<ShabdizTrace>();
     auto raw = r.get();
     r->engine = std::make_unique<PaperShabdiz>(
         r->self, std::vector<NodeID>(r->members.begin(), r->members.end()),
@@ -295,6 +378,12 @@ OverlayManagerImpl::pumpPaperShabdiz()
                 CLOG_INFO(Overlay, "[SHABDIZ ROSTER COMMITTED] view={} removed={} quorum={}",
                           b.view, b.data.size() - 1, r.engine->quorum());
                 continue;
+            }
+            if (r.trace)
+            {
+                r.trace->arm();
+                r.trace->record(*r.engine, "execute", static_cast<uint32_t>(PaperShabdiz::Kind::Commit),
+                                b.view, b.hash, r.self);
             }
             auto id = sha256(b.data);
             size_t appliedTxns = 0;
@@ -394,11 +483,11 @@ OverlayManagerImpl::pumpPaperShabdiz()
         {
             if (!r.members.count(id) || (out.to && !(*out.to == id)))
                 continue;
-            if (vote && peer->supportsShabdizCompactVotes)
+            bool useCompact = vote && peer->supportsShabdizCompactVotes;
+            if (useCompact)
             {
                 if (!compact)
                     compact = shabdiz_wire::compactVote(out.message);
-                peer->sendMessage(compact);
             }
             else
             {
@@ -407,8 +496,11 @@ OverlayManagerImpl::pumpPaperShabdiz()
                     full = wireMessage(encode(out.message));
                     full->customMessage().dependencyVp = out.message.epoch;
                 }
-                peer->sendMessage(full);
             }
+            if (r.trace)
+                r.trace->record(*r.engine, "enqueue", static_cast<uint32_t>(out.message.kind),
+                                out.message.view, out.message.value.hash, id);
+            peer->sendMessage(useCompact ? compact : full);
         }
     }
     if (r.timedFirstView && r.engine->committed().view >= r.timedFirstView + MAX_COLLECT_ATTEMPTS)
@@ -470,7 +562,10 @@ OverlayManagerImpl::pumpPaperShabdiz()
                     p.blockHash = id;
                     p.data = it->second;
                     p.origin = r.self;
-                    peer->second->sendMessage(wireMessage(p));
+                    auto msg = wireMessage(p);
+                    if (r.trace)
+                        r.trace->record(*r.engine, "enqueue", WORK_BATCH, 0, id, leader);
+                    peer->second->sendMessage(std::move(msg));
                     ++r.workSends;
                     r.workPayloadBytes += it->second.size();
                     sent.insert(leader);
@@ -497,6 +592,11 @@ OverlayManagerImpl::tickPaperShabdiz()
         return;
     initializePaperShabdiz();
     auto& r = *mPaperShabdiz;
+    if (r.trace && r.trace->end != Clock::time_point{} && Clock::now() >= r.trace->end)
+    {
+        r.trace->write(mApp.getConfig());
+        r.trace.reset();
+    }
     if (!r.timerArmed)
     {
         r.timerArmed = true;
@@ -631,10 +731,12 @@ OverlayManagerImpl::tickPaperShabdiz()
 }
 
 void
-OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer)
+OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
+                                      Clock::time_point overlayReadyAt)
 {
     initializePaperShabdiz();
     auto& r = *mPaperShabdiz;
+    auto handler = r.trace ? Clock::now() : Clock::time_point{};
     auto const& sender = peer.getPeerID();
     if (!r.members.count(sender))
         return;
@@ -645,6 +747,9 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer)
             return;
         peer.supportsShabdizCompactVotes = true;
         r.engine->receive(sender, *vote);
+        if (r.trace)
+            r.trace->record(*r.engine, "receive", static_cast<uint32_t>(vote->kind),
+                            vote->view, vote->value.hash, sender, overlayReadyAt, handler);
         pumpPaperShabdiz();
         return;
     }
@@ -687,6 +792,9 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer)
             return;
         r.engine->receive(sender, m);
     }
+    if (r.trace)
+        r.trace->record(*r.engine, "receive", p.kind, p.view, p.blockHash, sender,
+                        overlayReadyAt, handler);
     if (cm.vp == shabdiz_wire::COMPACT_VERSION)
         peer.supportsShabdizCompactVotes = true;
     pumpPaperShabdiz();
