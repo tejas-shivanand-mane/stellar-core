@@ -126,26 +126,32 @@ fastPipeline()
     Fixture f;
     auto b = f.add(1), c = f.add(2, b.hash);
     assert(!f.e.votedForCurrentProposal());
+    assert(!f.e.votedParentForSuccessor());
     f.e.receive(0, proposal(b));
+    assert(f.e.votedParentForSuccessor() == b.hash);
     assert(f.e.votedForCurrentProposal());
     assert(count(f.e.takeOutgoing(), Kind::Prepare) == 1);
     // Per-view guard blocks an equivocating leader's second proposal.
     auto fork = f.add(1, "g", "fork");
     f.e.receive(0, proposal(fork));
+    assert(f.e.votedParentForSuccessor() == b.hash);
     assert(count(f.e.takeOutgoing(), Kind::Prepare) == 0);
     f.vote(Kind::Prepare, b, {0, 1}); // local vote plus two peers
     assert(f.e.prepared().view == 1 && f.e.view() == 2 &&
            f.e.committed().view == 0);
     assert(f.e.fastProposalParent() == b.hash);
     assert(!f.e.votedForCurrentProposal());
+    assert(!f.e.votedParentForSuccessor());
     f.e.receive(1, proposal(c));
     assert(count(f.e.takeOutgoing(), Kind::Prepare) ==
            1); // parent is prepared, not committed
     f.vote(Kind::Prepare, c, {0, 1});
     assert(f.e.prepared().view == 2 &&
            f.e.view() == 2); // must wait for previous commit
+    assert(f.e.votedParentForSuccessor() == c.hash);
     f.vote(Kind::Commit, b, {0, 1, 2});
     assert(f.e.committed().view == 1 && f.e.view() == 3);
+    assert(!f.e.votedParentForSuccessor());
     f.vote(Kind::Commit, c, {0, 1, 2});
     assert(f.e.fastProposalParent() == c.hash);
     auto executed = f.e.takeExecuted();
@@ -167,6 +173,7 @@ pendingIngressParent()
             f.e.setCollectionWindow(2, 1);
         assert(f.e.fastProposalParent() == "g");
         f.e.receive(0, proposal(parent));
+        assert(f.e.votedParentForSuccessor().has_value() == !forceCollection);
         f.vote(Kind::Prepare, parent, {0, 1});
         assert(f.e.view() == 2 && f.e.committed().view == 0);
         if (forceCollection)

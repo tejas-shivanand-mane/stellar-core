@@ -30,6 +30,9 @@ struct PendingClientRequest
 static std::atomic<bool> g_propPending{false};
 static std::mutex g_clientRequestMutex;
 static std::queue<PendingClientRequest> g_clientRequestQueue;
+// Protected by g_clientRequestMutex. One timestamp per complete group in
+// the FIFO, sampled on the socket thread that enqueues its final request.
+static std::queue<std::chrono::steady_clock::time_point> g_batchFilledAt;
 
 void
 OverlayManagerImpl::startClientListener(int port)
@@ -168,6 +171,8 @@ OverlayManagerImpl::startClientListener(int port)
                         std::lock_guard<std::mutex> lock(g_clientRequestMutex);
                         g_clientRequestQueue.push(std::move(pending));
                         queueSize = g_clientRequestQueue.size();
+                        if (SHABDIZ_TRACE_AFTER_SEC && queueSize % SERVER_BATCH_SIZE == 0)
+                            g_batchFilledAt.push(std::chrono::steady_clock::now());
                     }
 
                     CLOG_DEBUG(Overlay,
@@ -235,7 +240,8 @@ getClientRequestQueueSize()
 }
 
 bool
-tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& clientAcks)
+tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& clientAcks,
+                    std::chrono::steady_clock::time_point* filledAt)
 {
     std::lock_guard<std::mutex> lock(g_clientRequestMutex);
 
@@ -244,6 +250,12 @@ tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& clientAcks)
         return false;
     }
 
+    if (SHABDIZ_TRACE_AFTER_SEC)
+    {
+        if (filledAt)
+            *filledAt = g_batchFilledAt.front();
+        g_batchFilledAt.pop();
+    }
     batch.transactions.clear();
     clientAcks.clear();
 

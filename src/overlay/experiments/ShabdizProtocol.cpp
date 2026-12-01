@@ -50,7 +50,7 @@ struct ShabdizTrace
     static constexpr size_t MAX_EVENTS = 131072;
     struct Event
     {
-        int64_t unixUs, dispatchUs, handlerUs;
+        int64_t unixUs, dispatchUs, handlerUs, batchReadyUnixUs;
         char const* stage;
         uint32_t kind;
         uint64_t view, localView, prepared, committed;
@@ -80,7 +80,8 @@ struct ShabdizTrace
 
     void record(PaperShabdiz const& engine, char const* stage, uint32_t kind,
                 uint64_t view, Hash const& hash, NodeID const& peer,
-                Clock::time_point ready = {}, Clock::time_point handler = {})
+                Clock::time_point ready = {}, Clock::time_point handler = {},
+                Clock::time_point batchReady = {})
     {
         auto now = Clock::now();
         if (now < start || now >= end)
@@ -92,7 +93,8 @@ struct ShabdizTrace
         }
         auto dispatchUs = ready == Clock::time_point{} ? -1 : micros(handler - ready);
         auto handlerUs = handler == Clock::time_point{} ? -1 : micros(now - handler);
-        events.push_back({anchorUnixUs + micros(now - anchor), dispatchUs, handlerUs,
+        auto batchUs = batchReady == Clock::time_point{} ? -1 : anchorUnixUs + micros(batchReady - anchor);
+        events.push_back({anchorUnixUs + micros(now - anchor), dispatchUs, handlerUs, batchUs,
                           stage, kind, view, engine.view(), engine.prepared().view,
                           engine.committed().view, hash, peer});
     }
@@ -106,12 +108,12 @@ struct ShabdizTrace
              << " end_us=" << anchorUnixUs + micros(end - anchor)
              << " events=" << events.size() << " dropped=" << dropped << '\n';
         file << "unix_us\tstage\tkind\tview\thash\tpeer\tlocal_view\tprepared\tcommitted"
-                "\tdispatch_us\thandler_us\n";
+                "\tdispatch_us\thandler_us\tbatch_ready_unix_us\n";
         for (auto const& e : events)
             file << e.unixUs << '\t' << e.stage << '\t' << e.kind << '\t' << e.view << '\t'
                  << binToHex(e.hash) << '\t' << cfg.toStrKey(e.peer, true) << '\t'
                  << e.localView << '\t' << e.prepared << '\t' << e.committed << '\t'
-                 << e.dispatchUs << '\t' << e.handlerUs << '\n';
+                 << e.dispatchUs << '\t' << e.handlerUs << '\t' << e.batchReadyUnixUs << '\n';
         file.close();
         if (!file)
             CLOG_WARNING(Overlay, "[SHABDIZ TRACE] write failed: {}", path.string());
@@ -201,8 +203,8 @@ struct ShabdizRuntime
     Hash applied{};
     bool started = false, timerArmed = false, forced = false, pumping = false;
     uint64_t generation = 0, forwardedView = 0, forwardedEpoch = 0;
-    std::optional<Hash> forwardedFastParent;
-    uint64_t workSends = 0, workPayloadBytes = 0;
+    std::optional<Hash> forwardedFastParent, lastVotedParent;
+    uint64_t workSends = 0, workPayloadBytes = 0, workAheadSends = 0;
     uint64_t fastProposals = 0, slowProposals = 0, collects = 0, wishes = 0;
     bool newWork = false, retryWork = false;
     Clock::time_point deadline, retry;
@@ -265,33 +267,39 @@ struct ShabdizRuntime
         }
         return false;
     }
-    std::optional<std::string>
-    nextData(Hash parent)
+    decltype(work)::const_iterator
+    nextWork(Hash parent, bool localOnly) const
     {
         // Exclude batches already on the proposed ancestry, including blocks
         // committed by the engine but not yet applied by the adapter.
         if (work.empty())
-            return {};
+            return work.end();
         std::set<Hash> onBranch;
         while (parent != applied)
         {
             auto it = cache.find(parent);
             if (it == cache.end())
-                return {};
+                return work.end();
             onBranch.insert(sha256(it->second.data));
             parent = it->second.parent;
         }
         for (auto const& id : workOrder)
         {
             auto it = work.find(id);
-            if (it != work.end() && !onBranch.count(id))
-            {
-                if (trace)
-                    trace->record(*engine, "select", WORK_BATCH, engine->view(), id, self);
-                return it->second;
-            }
+            if (it != work.end() && (!localOnly || localAcks.count(id)) && !onBranch.count(id))
+                return it;
         }
-        return {};
+        return work.end();
+    }
+    std::optional<std::string>
+    nextData(Hash const& parent)
+    {
+        auto it = nextWork(parent, false);
+        if (it == work.end())
+            return {};
+        if (trace)
+            trace->record(*engine, "select", WORK_BATCH, engine->view(), it->first, self);
+        return it->second;
     }
 };
 
@@ -342,9 +350,9 @@ OverlayManagerImpl::initializePaperShabdiz()
               "[SHABDIZ CONFIG] members={} quorum={} leader=round-robin skip_disconnected={} "
               "prepared_pipeline=true fast_path_only={} archive=none "
               "archive_format=memory_only archive_batch_blocks=0 "
-              "archive_memory_blocks={}",
+              "archive_memory_blocks={} forward_ahead={}",
               r->members.size(), r->engine->quorum(), !SHABDIZ_FAST_PATH_ONLY,
-              SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE);
+              SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE, SHABDIZ_FORWARD_AHEAD);
     if (cfg.SEND_CUSTOM_MESSAGE)
     {
         // Join a delayed commit's view to its configured validator name.
@@ -439,7 +447,9 @@ OverlayManagerImpl::pumpPaperShabdiz()
     auto parent = withinPipeline ? r.engine->fastProposalParent() : std::nullopt;
     // Collection can open in the same view. Reconsider a skipped batch as
     // soon as the fast parent changes, even without new client input.
-    bool forwardWork = r.forwardedFastParent != parent ||
+    auto votedParent = SHABDIZ_FORWARD_AHEAD && withinPipeline
+                           ? r.engine->votedParentForSuccessor() : std::nullopt;
+    bool forwardWork = r.forwardedFastParent != parent || r.lastVotedParent != votedParent ||
                        r.newWork || r.forwardedView != r.engine->view() ||
                        r.forwardedEpoch != r.engine->leaderEpoch();
     // Building the merged peer map copies one entry per connection. Most
@@ -523,8 +533,29 @@ OverlayManagerImpl::pumpPaperShabdiz()
     {
         r.newWork = false;
         r.forwardedFastParent = parent;
+        r.lastVotedParent = votedParent;
         r.forwardedView = r.engine->view();
         r.forwardedEpoch = r.engine->leaderEpoch();
+        auto sendBatch = [&](auto const& peer, auto const& batch, bool retry, bool ahead) {
+            auto const& [id, data] = *batch;
+            auto& sent = r.forwardedTo[id];
+            if (!retry && sent.count(peer->first))
+                return;
+            ShabdizPacket p{};
+            p.wireVersion = WIRE_VERSION;
+            p.kind = WORK_BATCH;
+            p.blockHash = id;
+            p.data = data;
+            p.origin = r.self;
+            auto msg = wireMessage(p);
+            if (r.trace)
+                r.trace->record(*r.engine, "enqueue", WORK_BATCH, 0, id, peer->first);
+            peer->second->sendMessage(std::move(msg));
+            ++r.workSends;
+            r.workAheadSends += ahead;
+            r.workPayloadBytes += data.size();
+            sent.insert(peer->first);
+        };
         auto const& leader = r.engine->workLeader();
         auto peer = peers.find(leader);
         bool fast = parent.has_value() && !r.retryWork;
@@ -553,23 +584,18 @@ OverlayManagerImpl::pumpPaperShabdiz()
                 auto it = r.work.find(id);
                 if (it == r.work.end())
                     continue;
-                auto& sent = r.forwardedTo[id];
-                if (r.retryWork || !sent.count(leader))
-                {
-                    ShabdizPacket p{};
-                    p.wireVersion = WIRE_VERSION;
-                    p.kind = WORK_BATCH;
-                    p.blockHash = id;
-                    p.data = it->second;
-                    p.origin = r.self;
-                    auto msg = wireMessage(p);
-                    if (r.trace)
-                        r.trace->record(*r.engine, "enqueue", WORK_BATCH, 0, id, leader);
-                    peer->second->sendMessage(std::move(msg));
-                    ++r.workSends;
-                    r.workPayloadBytes += it->second.size();
-                    sent.insert(leader);
-                }
+                sendBatch(peer, it, r.retryWork, false);
+            }
+        }
+        if (votedParent && !r.retryWork)
+        {
+            auto const& successor = r.engine->leader(r.engine->view() + 1);
+            auto dest = peers.find(successor);
+            if (!(successor == r.self) && dest != peers.end())
+            {
+                auto batch = r.nextWork(*votedParent, true);
+                if (batch != r.work.end())
+                    sendBatch(dest, batch, false, true);
             }
         }
         r.retryWork = false;
@@ -634,18 +660,20 @@ OverlayManagerImpl::tickPaperShabdiz()
                   SHABDIZ_FAST_PATH_ONLY);
     }
     // SEND_CUSTOM_MESSAGE remains the client ingress selector, not leader(v).
-    // Queue full batches locally; pump forwards them only to the current
-    // leader.
+    // Queue full batches locally for the routing decision in the pump.
     if (mApp.getConfig().SEND_CUSTOM_MESSAGE && g_clientListenerActive)
     {
         TransactionBatch batch;
         std::vector<ClientAck> acks;
-        while (tryBuildServerBatch(batch, acks))
+        Clock::time_point filledAt;
+        while (tryBuildServerBatch(batch, acks, r.trace ? &filledAt : nullptr))
         {
             auto data = batch.serialize();
             auto id = sha256(data);
             if (!r.batch(data, id))
                 throw std::runtime_error("Invalid local Shabdiz batch");
+            if (r.trace)
+                r.trace->record(*r.engine, "batch_built", WORK_BATCH, 0, id, r.self, {}, {}, filledAt);
             r.addWork(id, data);
             auto& local = r.localAcks[id];
             local.insert(local.end(), acks.begin(), acks.end());
@@ -712,10 +740,10 @@ OverlayManagerImpl::tickPaperShabdiz()
         r.retryWork = true;
         CLOG_INFO(Overlay,
                   "[SHABDIZ STATE] view={} prepared={} committed={} fast={} "
-                  "slow={} collects={} wishes={} work_sends={} work_payload_bytes={}",
+                  "slow={} collects={} wishes={} work_sends={} work_payload_bytes={} work_ahead_sends={}",
                   r.engine->view(), r.engine->prepared().view,
                   r.engine->committed().view, r.fastProposals, r.slowProposals,
-                  r.collects, r.wishes, r.workSends, r.workPayloadBytes);
+                  r.collects, r.wishes, r.workSends, r.workPayloadBytes, r.workAheadSends);
         auto archive = r.archive.stats();
         CLOG_INFO(
             Overlay,

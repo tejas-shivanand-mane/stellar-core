@@ -97,6 +97,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     {
         std::optional<Hash> prepareSent;
         bool fastProposed = false, slowProposed = false;
+        bool votedFastData = false;
         bool collectSent = false, sendSent = false;
         bool forceSlow = false;
         std::vector<Message> proposals;
@@ -818,6 +819,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
             if (acceptable)
             {
                 s.prepareSent = b.hash;
+                s.votedFastData = p.kind == Kind::FastProposal && !isLeaderPoolBlock(b.data);
                 mPS.insert(p.value);
                 changed = true;
                 emit(message(Kind::Prepare, v, p.value));
@@ -1041,6 +1043,20 @@ template <typename Node, typename Hash> class ShabdizConsensus
             !fastParentReady(mView, it->second))
             return {};
         return mPrepared.hash;
+    }
+    // Payload-routing hint after accepting a fast proposal. The successor
+    // still needs to enter its own view and satisfy its normal proposal rules.
+    std::optional<Hash>
+    votedParentForSuccessor() const
+    {
+        if (!mView || mView == std::numeric_limits<View>::max() ||
+            mNewPool || mProposePool || !mUnavailableLeaders.empty() ||
+            mHighestWish > mView || mForceSlow || inCollectionWindow(mView + 1))
+            return {};
+        auto const& state = mViews.at(mView);
+        if (state.forceSlow || state.collectSent || state.sendSent || !state.votedFastData)
+            return {};
+        return state.prepareSent;
     }
     bool
     setUnavailableLeaders(std::set<Node> unavailable)

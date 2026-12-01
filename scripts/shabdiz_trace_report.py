@@ -7,6 +7,10 @@ def summarize_shabdiz_trace(node_dirs):
 
     nodes, sends, arrivals = {}, defaultdict(list), defaultdict(list)
     quorum, prepared_at, proposals, executions = {}, {}, {}, []
+    selected, work_sends, fills = defaultdict(list), defaultdict(list), defaultdict(list)
+    fast_proposed, executed_at, ingress_entered = {}, {}, {}
+    work_received = defaultdict(list)
+    last_ingress_event = None
     for index, directory in enumerate(node_dirs, 1):
         name = f'node-{index}'
         path = directory / 'shabdiz-trace.tsv'
@@ -22,7 +26,22 @@ def summarize_shabdiz_trace(node_dirs):
                 block, peer = row['hash'], row['peer']
                 if name == 'node-1':
                     prepared_at.setdefault(int(row['prepared']), stamp)
-                if row['stage'] == 'enqueue':
+                    local_view = int(row['local_view'])
+                    if last_ingress_event and last_ingress_event[0] == local_view - 1:
+                        ingress_entered[local_view] = last_ingress_event[1], stamp
+                    last_ingress_event = local_view, stamp
+                stage = row['stage']
+                if stage == 'execute':
+                    executed_at[node, view] = stamp
+                elif stage == 'select':
+                    selected[node, view].append((stamp, block))
+                elif stage == 'batch_built' and name == 'node-1':
+                    fills[block].append(int(row['batch_ready_unix_us']))
+                if stage == 'enqueue':
+                    if kind == 0:
+                        fast_proposed.setdefault((node, view), stamp)
+                    if kind == 100 and name == 'node-1':
+                        work_sends[peer, block].append((stamp, int(row['local_view'])))
                     if kind in (0, 1):
                         key = view, block
                         if key not in proposals or stamp < proposals[key][0]:
@@ -30,6 +49,8 @@ def summarize_shabdiz_trace(node_dirs):
                     sends[node, peer, kind, view, block].append(stamp)
                 elif row['stage'] == 'receive':
                     arrivals[peer, node, kind, view, block].append(stamp)
+                    if kind == 100:
+                        work_received[peer, node, block].append(committed)
                     # Identify a packet that actually advanced this replica's committed tip.
                     if (name == 'node-1' and previous is not None and
                             previous < committed and view == committed):
@@ -47,8 +68,54 @@ def summarize_shabdiz_trace(node_dirs):
                    if view == prev + 1), reverse=True)
     print(f'Ingress captured {len(gaps)} consecutive commit intervals, '
           f'{sum(g[0] >= 50000 for g in gaps)} at least 50 ms.')
+    from statistics import median
+    ingress = next(node for node in nodes if nodes[node] == 'node-1')
+    matched = early = overlaps = leader_matched = full_before = full_matched = 0
+    before_entry = after_entry = between_events = 0
+    ready_at_leader = 0
+    waits = []
+    for (leader, v), proposed in fast_proposed.items():
+        if leader == ingress or len(selected[leader, v]) != 1:
+            continue
+        selection, batch = selected[leader, v][0]
+        if selection > proposed:
+            continue
+        parent_exec = executed_at.get((leader, v - 1))
+        if parent_exec is not None:
+            leader_matched += 1
+            overlaps += proposed < parent_exec
+        forwards = work_sends[leader, batch]
+        received = work_received[ingress, leader, batch]
+        if len(forwards) != 1 or len(received) != 1:
+            continue
+        sent, sender_view = forwards[0]
+        matched += 1
+        early += sender_view < v
+        ready_at_leader += received[0] < v - 1
+        if len(fills[batch]) == 1 and 0 <= fills[batch][0] <= sent:
+            ready = fills[batch][0]
+            waits.append(sent - ready)
+            if v in ingress_entered:
+                last_old, first_new = ingress_entered[v]
+                if ready < last_old:
+                    before_entry += 1
+                elif ready > first_new:
+                    after_entry += 1
+                else:
+                    between_events += 1
+            ingress_parent = executed_at.get((ingress, v - 1))
+            if ingress_parent is not None:
+                full_matched += 1
+                full_before += ready < ingress_parent
+    print(f'Remote fast proposals enqueued before the leader executed their parent: {overlaps}/{leader_matched}.')
+    print(f'Unique matched batches sent before ingress entered the target view: {early}/{matched}.')
+    print(f'Those batches received before the successor committed its parent: {ready_at_leader}/{matched}.')
+    if waits:
+        print(f'Batch full relative to ingress entering the target view: {before_entry} before, '
+              f'{after_entry} after, {between_events} within the transition timestamp bounds.')
+        print(f'Batches full before ingress executed the parent: {full_before}/{full_matched}. '
+              f'Median time from final write to forwarding: {median(waits):.0f} µs ({len(waits)} batches).')
     if gaps:
-        from statistics import median
         durations = sorted(g[0] for g in gaps)
         p99 = durations[(99 * len(durations) - 1) // 100]
         print(f'Median {median(durations) / 1000:.2f} ms, p99 {p99 / 1000:.2f} ms, '

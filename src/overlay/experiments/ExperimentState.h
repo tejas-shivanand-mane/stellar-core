@@ -249,7 +249,8 @@ size_t getRSS_MB();
 Hash makeBlock(Hash const& prev, int txnCount);
 void ackClientBatchesForBlock(uint64_t view, Hash const& blockHash);
 size_t getClientRequestQueueSize();
-bool tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& acks);
+bool tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& acks,
+                         std::chrono::steady_clock::time_point* filledAt = nullptr);
 TransactionBatch makeSyntheticYCSBBatch(Application& app,
                                         std::string const& senderShortID,
                                         uint64_t startTxnId, size_t batchSize);
