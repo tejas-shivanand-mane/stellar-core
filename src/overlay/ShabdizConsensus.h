@@ -753,15 +753,19 @@ template <typename Node, typename Hash> class ShabdizConsensus
         return changed;
     }
     bool
+    fastParentReady(View v, ViewState const& s) const
+    {
+        return v && mPrepared.view == v - 1 &&
+               (v <= 1 || mCommitted.view >= v - 2) && !s.forceSlow;
+    }
+    bool
     proposalRules(View v, ViewState& s)
     {
         bool changed = false;
         if (mSelf == leader(v) && v == mView && !s.fastProposed &&
             !s.collectSent)
         {
-            bool fast = mPrepared.view == v - 1 &&
-                        (v <= 1 || mCommitted.view >= v - 2) && !s.forceSlow;
-            if (!fast)
+            if (!fastParentReady(v, s))
             {
                 if (mFastPathOnly)
                     return false; // wait; never replace a failed fast path
@@ -1020,6 +1024,23 @@ template <typename Node, typename Hash> class ShabdizConsensus
     workLeader() const
     {
         return leader(nextEligibleView(mView));
+    }
+    bool
+    votedForCurrentProposal() const
+    {
+        return mView && mViews.at(mView).prepareSent.has_value();
+    }
+    // A transport hint only. Recovery or a skipped leader can select a
+    // different parent, so leave pending input eligible in those views.
+    std::optional<Hash>
+    fastProposalParent() const
+    {
+        auto it = mViews.find(mView);
+        if (it == mViews.end() || it->second.collectSent || it->second.sendSent ||
+            nextEligibleView(mView) != mView ||
+            !fastParentReady(mView, it->second))
+            return {};
+        return mPrepared.hash;
     }
     bool
     setUnavailableLeaders(std::set<Node> unavailable)

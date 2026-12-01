@@ -124,6 +124,8 @@ struct ShabdizRuntime
     Hash applied{};
     bool started = false, timerArmed = false, forced = false, pumping = false;
     uint64_t generation = 0, forwardedView = 0, forwardedEpoch = 0;
+    std::optional<Hash> forwardedFastParent;
+    uint64_t workSends = 0, workPayloadBytes = 0;
     uint64_t fastProposals = 0, slowProposals = 0, collects = 0, wishes = 0;
     bool newWork = false, retryWork = false;
     Clock::time_point deadline, retry;
@@ -151,22 +153,9 @@ struct ShabdizRuntime
     void
     remember(PaperShabdiz::Block const& b)
     {
-        if (cache.count(b.hash))
-            return;
-        PaperShabdiz::Message m;
-        m.kind = PaperShabdiz::Kind::BlockData;
-        m.value = {b.view, b.hash};
-        m.block = b;
-        auto bytes = xdr::xdr_to_opaque(encode(m));
-        archive.put("b-" + binToHex(b.hash),
-                    std::string(reinterpret_cast<char const*>(bytes.data()),
-                                bytes.size()));
-        cacheBlock(b);
-    }
-    void
-    cacheBlock(PaperShabdiz::Block const& b)
-    {
-        if (cache.emplace(b.hash, b).second)
+        // This typed FIFO is the block store used by GetBlock as well as
+        // voting. The memory-only archive keeps execution markers separately.
+        if (cache.try_emplace(b.hash, b).second)
             cacheOrder.push_back(b.hash);
         while (cache.size() > BLOCK_CACHE_SIZE)
         {
@@ -180,18 +169,7 @@ struct ShabdizRuntime
         auto it = cache.find(h);
         if (it != cache.end())
             return it->second;
-        auto stored = archive.get("b-" + binToHex(h));
-        if (!stored)
-            return {};
-        std::vector<char> bytes(stored->begin(), stored->end());
-        ShabdizPacket p;
-        xdr::xdr_from_opaque(bytes, p);
-        auto m = decode(p);
-        if (!m.block || m.block->hash != h ||
-            blockDigest(m.block->view, m.block->parent, m.block->data) != h)
-            throw std::runtime_error("Corrupt Shabdiz block archive");
-        cacheBlock(*m.block);
-        return m.block;
+        return {};
     }
     bool
     executed(Hash const& h)
@@ -215,14 +193,16 @@ struct ShabdizRuntime
     {
         // Exclude batches already on the proposed ancestry, including blocks
         // committed by the engine but not yet applied by the adapter.
+        if (work.empty())
+            return {};
         std::set<Hash> onBranch;
         while (parent != applied)
         {
-            auto b = read(parent);
-            if (!b)
+            auto it = cache.find(parent);
+            if (it == cache.end())
                 return {};
-            onBranch.insert(sha256(b->data));
-            parent = b->parent;
+            onBranch.insert(sha256(it->second.data));
+            parent = it->second.parent;
         }
         for (auto const& id : workOrder)
         {
@@ -364,7 +344,14 @@ OverlayManagerImpl::pumpPaperShabdiz()
         CLOG_INFO(Overlay, "[SHABDIZ LEADER POOL] epoch={} eligible={} excluded={} quorum={}",
                   r.engine->leaderEpoch(), r.engine->proposerCount(), excluded, r.engine->quorum());
     }
-    bool forwardWork = r.newWork || r.forwardedView != r.engine->view() ||
+    // One prepared block can overlap one successor. With a deeper backlog,
+    // eager forwarding can preload a leader for its next turn in the rotation.
+    bool withinPipeline = !r.localAcks.empty() && r.localAcks.size() <= 2;
+    auto parent = withinPipeline ? r.engine->fastProposalParent() : std::nullopt;
+    // Collection can open in the same view. Reconsider a skipped batch as
+    // soon as the fast parent changes, even without new client input.
+    bool forwardWork = r.forwardedFastParent != parent ||
+                       r.newWork || r.forwardedView != r.engine->view() ||
                        r.forwardedEpoch != r.engine->leaderEpoch();
     // Building the merged peer map copies one entry per connection. Most
     // individual votes need neither a broadcast nor any client forwarding.
@@ -443,28 +430,53 @@ OverlayManagerImpl::pumpPaperShabdiz()
     if (forwardWork)
     {
         r.newWork = false;
+        r.forwardedFastParent = parent;
         r.forwardedView = r.engine->view();
         r.forwardedEpoch = r.engine->leaderEpoch();
         auto const& leader = r.engine->workLeader();
         auto peer = peers.find(leader);
-        if (!(leader == r.self) && peer != peers.end())
+        bool fast = parent.has_value() && !r.retryWork;
+        if (!(leader == r.self) && peer != peers.end() && !r.localAcks.empty() &&
+            !(fast && r.engine->votedForCurrentProposal()))
+        {
+            // A fast proposer needs one new batch. Its prepared parent may
+            // still be awaiting an ACK. Keep that batch and any later work at
+            // ingress for rotation. Fall back to ordinary forwarding on a
+            // missing parent, during collection, or on the periodic retry.
+            auto block = parent ? r.cache.find(*parent) : r.cache.end();
+            bool singleBatch = fast && (*parent == r.applied || block != r.cache.end());
+            auto selected = r.workOrder.end();
+            if (singleBatch)
+                selected = std::find_if(r.workOrder.begin(), r.workOrder.end(),
+                    [&](Hash const& id) {
+                        auto it = r.work.find(id);
+                        return it != r.work.end() && r.localAcks.count(id) &&
+                               (block == r.cache.end() || it->second != block->second.data);
+                    });
             for (auto const& ack : r.localAcks)
             {
-                auto it = r.work.find(ack.first);
+                auto const& id = ack.first;
+                if (singleBatch && (selected == r.workOrder.end() || *selected != id))
+                    continue;
+                auto it = r.work.find(id);
                 if (it == r.work.end())
                     continue;
-                auto& sent = r.forwardedTo[ack.first];
-                if (!r.retryWork && sent.count(leader))
-                    continue;
-                ShabdizPacket p{};
-                p.wireVersion = WIRE_VERSION;
-                p.kind = WORK_BATCH;
-                p.blockHash = ack.first;
-                p.data = it->second;
-                p.origin = r.self;
-                peer->second->sendMessage(wireMessage(p));
-                sent.insert(leader);
+                auto& sent = r.forwardedTo[id];
+                if (r.retryWork || !sent.count(leader))
+                {
+                    ShabdizPacket p{};
+                    p.wireVersion = WIRE_VERSION;
+                    p.kind = WORK_BATCH;
+                    p.blockHash = id;
+                    p.data = it->second;
+                    p.origin = r.self;
+                    peer->second->sendMessage(wireMessage(p));
+                    ++r.workSends;
+                    r.workPayloadBytes += it->second.size();
+                    sent.insert(leader);
+                }
             }
+        }
         r.retryWork = false;
     }
     // Queue authorized consensus traffic and forward pending work before
@@ -600,10 +612,10 @@ OverlayManagerImpl::tickPaperShabdiz()
         r.retryWork = true;
         CLOG_INFO(Overlay,
                   "[SHABDIZ STATE] view={} prepared={} committed={} fast={} "
-                  "slow={} collects={} wishes={}",
+                  "slow={} collects={} wishes={} work_sends={} work_payload_bytes={}",
                   r.engine->view(), r.engine->prepared().view,
                   r.engine->committed().view, r.fastProposals, r.slowProposals,
-                  r.collects, r.wishes);
+                  r.collects, r.wishes, r.workSends, r.workPayloadBytes);
         auto archive = r.archive.stats();
         CLOG_INFO(
             Overlay,

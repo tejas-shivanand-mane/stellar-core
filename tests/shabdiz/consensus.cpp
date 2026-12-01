@@ -125,7 +125,9 @@ fastPipeline()
 {
     Fixture f;
     auto b = f.add(1), c = f.add(2, b.hash);
+    assert(!f.e.votedForCurrentProposal());
     f.e.receive(0, proposal(b));
+    assert(f.e.votedForCurrentProposal());
     assert(count(f.e.takeOutgoing(), Kind::Prepare) == 1);
     // Per-view guard blocks an equivocating leader's second proposal.
     auto fork = f.add(1, "g", "fork");
@@ -134,6 +136,8 @@ fastPipeline()
     f.vote(Kind::Prepare, b, {0, 1}); // local vote plus two peers
     assert(f.e.prepared().view == 1 && f.e.view() == 2 &&
            f.e.committed().view == 0);
+    assert(f.e.fastProposalParent() == b.hash);
+    assert(!f.e.votedForCurrentProposal());
     f.e.receive(1, proposal(c));
     assert(count(f.e.takeOutgoing(), Kind::Prepare) ==
            1); // parent is prepared, not committed
@@ -143,12 +147,37 @@ fastPipeline()
     f.vote(Kind::Commit, b, {0, 1, 2});
     assert(f.e.committed().view == 1 && f.e.view() == 3);
     f.vote(Kind::Commit, c, {0, 1, 2});
+    assert(f.e.fastProposalParent() == c.hash);
     auto executed = f.e.takeExecuted();
     assert(executed.size() == 2 && executed[0].hash == b.hash &&
            executed[1].hash == c.hash);
     f.vote(Kind::Commit, c, {0, 1, 2});
     assert(f.e.takeExecuted().empty());
     assert(f.e.retainedViews() == 2 && f.e.prepareHistorySize() == 1);
+}
+
+void
+pendingIngressParent()
+{
+    for (bool forceCollection : {false, true})
+    {
+        Fixture f;
+        auto parent = makeBlock(1);
+        if (forceCollection)
+            f.e.setCollectionWindow(2, 1);
+        assert(f.e.fastProposalParent() == "g");
+        f.e.receive(0, proposal(parent));
+        f.vote(Kind::Prepare, parent, {0, 1});
+        assert(f.e.view() == 2 && f.e.committed().view == 0);
+        if (forceCollection)
+            assert(!f.e.fastProposalParent());
+        else
+        {
+            assert(f.e.fastProposalParent() == parent.hash);
+            f.e.receive(1, msg(Kind::Collect, 2));
+            assert(!f.e.fastProposalParent());
+        }
+    }
 }
 
 void
@@ -785,6 +814,7 @@ main()
     firstVoteCounts();
     fastPathOnlyBoundaries();
     fastPipeline();
+    pendingIngressParent();
     closeAndPrune();
     memoryWindows();
     dependencies();
