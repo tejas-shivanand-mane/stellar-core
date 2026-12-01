@@ -28,7 +28,6 @@ static int TOTAL_REQUESTS = 10000;       // total across all client threads
 static int DURATION_SEC = 0;             // 0 = use TOTAL_REQUESTS, >0 = run for N seconds
 static int SEND_INTERVAL_US = 0;         // per-thread sleep between requests
 static int CLIENT_THREADS = 1;
-static bool FINISH_WRITE_BATCH = false;
 
 // If generateYCSBOp() uses shared/global RNG internally, protect it.
 // If you later confirm it is thread-safe and this becomes a bottleneck,
@@ -40,8 +39,7 @@ static std::mutex g_workloadMutex;
 
 // ---- Serialization ----
 static std::string
-serializeRequest(uint64_t requestId, uint64_t txnId, int workerId, bool padding,
-                 bool& isWrite)
+serializeRequest(uint64_t requestId, uint64_t txnId, int workerId)
 {
     uint64_t ts =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -50,17 +48,11 @@ serializeRequest(uint64_t requestId, uint64_t txnId, int workerId, bool padding,
     CustomTransaction txn;
     txn.txnId = txnId;
 
-    if (padding)
-    {
-        txn.payload = "UPDATE __benchmark_drain__ 1";
-    }
-    else
     {
         std::lock_guard<std::mutex> lock(g_workloadMutex);
         txn.payload = stellar::experiment::generateYCSBOp();
     }
 
-    isWrite = FINISH_WRITE_BATCH && !padding && txn.payload.compare(0, 5, "READ ") != 0;
     txn.timestamp = ts;
     txn.sender = "client-" + std::to_string(workerId);
 
@@ -324,12 +316,6 @@ struct SharedState
     std::atomic<uint64_t> totalAcked{0};
 
     std::atomic<bool> stopRequested{false};
-
-    // Each worker contributes once, after it stops producing measured traffic.
-    std::mutex drainMutex;
-    int finishedSenders = 0;
-    uint64_t workloadWrites = 0;
-    uint64_t paddingSent = 0; // Only the last sender writes this, read after join.
 };
 
 struct ClientWorker
@@ -338,7 +324,6 @@ struct ClientWorker
     int fd = -1;
 
     SharedState* shared = nullptr;
-    uint64_t writesSent = 0;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -419,20 +404,18 @@ struct ClientWorker
         return true;
     }
 
-    bool sendRequest(uint64_t requestId, bool padding = false)
+    bool sendRequest(uint64_t requestId)
     {
         uint64_t txnId = requestId;
 
-        bool isWrite;
-        std::string data = serializeRequest(requestId, txnId, workerId, padding, isWrite);
+        std::string data = serializeRequest(requestId, txnId, workerId);
         uint32_t lenNet = htonl((uint32_t)data.size());
 
         auto sendTime = std::chrono::steady_clock::now();
 
         {
             std::lock_guard<std::mutex> lock(mu);
-            // A tail write must be acknowledged, but is outside the measured workload.
-            inFlight[requestId] = padding ? std::chrono::steady_clock::time_point{} : sendTime;
+            inFlight[requestId] = sendTime;
         }
 
         bool ok =
@@ -451,8 +434,6 @@ struct ClientWorker
             return false;
         }
 
-        if (isWrite)
-            ++writesSent;
         shared->totalSent.fetch_add(1);
 
         return true;
@@ -469,12 +450,11 @@ struct ClientWorker
 
             if (it != inFlight.end())
             {
-                if (it->second != std::chrono::steady_clock::time_point{})
-                {
-                    int64_t latUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                                        now - it->second).count();
-                    shared->stats.record(latUs);
-                }
+                int64_t latUs =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        now - it->second).count();
+
+                shared->stats.record(latUs);
                 shared->totalAcked.fetch_add(1);
 
                 inFlight.erase(it);
@@ -482,31 +462,6 @@ struct ClientWorker
         }
 
         cv.notify_one();
-    }
-
-    void finishWriteBatch()
-    {
-        uint64_t extra = 0;
-        {
-            std::lock_guard<std::mutex> lock(shared->drainMutex);
-            shared->workloadWrites += writesSent;
-            if (++shared->finishedSenders != CLIENT_THREADS)
-                return;
-            auto remainder = shared->workloadWrites % SERVER_BATCH_SIZE_HINT;
-            extra = remainder ? SERVER_BATCH_SIZE_HINT - remainder : 0;
-        }
-        printf("[CLIENT_DRAIN_BEGIN] workload_writes=%lu padding_needed=%lu sent=%lu acked=%lu\n",
-               (unsigned long)shared->workloadWrites, (unsigned long)extra,
-               (unsigned long)shared->totalSent.load(), (unsigned long)shared->totalAcked.load());
-        fflush(stdout);
-        // At the cutoff every send window can be blocked behind the same
-        // partial batch. Submit its bounded suffix before waiting for ACKs.
-        for (uint64_t i = 0; i < extra && !shared->stopRequested.load(); ++i)
-        {
-            if (!sendRequest(shared->nextRequestId.fetch_add(1), true))
-                break;
-            ++shared->paddingSent;
-        }
     }
 
     void run()
@@ -539,16 +494,8 @@ struct ClientWorker
 
                 onAck(be64toh(ackNet));
             }
-            if (FINISH_WRITE_BATCH)
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                if (!done.load())
-                    shared->stopRequested.store(true);
-                cv.notify_all();
-            }
         });
 
-        auto cutoff = shared->startTime + std::chrono::seconds(DURATION_SEC);
         while (!shared->stopRequested.load())
         {
             uint64_t requestId = 0;
@@ -561,20 +508,10 @@ struct ClientWorker
             {
                 std::unique_lock<std::mutex> lock(mu);
 
-                auto canSend = [this]() {
+                cv.wait(lock, [this]() {
                     return shared->stopRequested.load() ||
                            (int)inFlight.size() < MAX_IN_FLIGHT;
-                };
-                if (FINISH_WRITE_BATCH)
-                {
-                    cv.wait_until(lock, cutoff, canSend);
-                    if (std::chrono::steady_clock::now() >= cutoff)
-                        break;
-                }
-                else
-                {
-                    cv.wait(lock, canSend);
-                }
+                });
 
                 if (shared->stopRequested.load())
                 {
@@ -587,33 +524,16 @@ struct ClientWorker
                 break;
             }
 
-            if (FINISH_WRITE_BATCH && SEND_INTERVAL_US > 0)
-                std::this_thread::sleep_until(std::min(cutoff, std::chrono::steady_clock::now() +
-                                                       std::chrono::microseconds(SEND_INTERVAL_US)));
-            else
-                sleepBetweenRequests();
+            sleepBetweenRequests();
         }
-
-        if (FINISH_WRITE_BATCH && !shared->stopRequested.load())
-            finishWriteBatch();
 
         // Wait for all ACKs for this worker.
         {
             std::unique_lock<std::mutex> lock(mu);
 
-            auto drained = [this]() {
+            cv.wait(lock, [this]() {
                 return inFlight.empty() || shared->stopRequested.load();
-            };
-            if (FINISH_WRITE_BATCH)
-            {
-                // A different worker can report an I/O failure on its socket.
-                while (!drained())
-                    cv.wait_for(lock, std::chrono::milliseconds(250));
-            }
-            else
-            {
-                cv.wait(lock, drained);
-            }
+            });
         }
 
         done.store(true);
@@ -638,14 +558,12 @@ struct ClientWorker
 
 int main(int argc, char* argv[])
 {
-    if (argc == 2 && std::string(argv[1]) == "--supports-finish-write-batch")
-        return 0;
     if (argc < 6)
     {
         fprintf(stderr,
             "Usage: client <leader_ip> <port> "
             "<max_in_flight_per_thread> <total_requests> <server_batch_size_hint> "
-            "[duration_sec] [send_interval_us] [client_threads] [--finish-write-batch]\n"
+            "[duration_sec] [send_interval_us] [client_threads]\n"
             "Example fixed requests: ./client 10.128.0.5 12000 1000 100000 100 0 0 8\n"
             "Example duration run:   ./client 10.128.0.5 12000 1000 100000 100 60 0 8\n");
 
@@ -676,15 +594,6 @@ int main(int argc, char* argv[])
         CLIENT_THREADS = std::stoi(argv[8]);
     }
 
-    if (argc >= 10)
-    {
-        FINISH_WRITE_BATCH = argc == 10 && std::string(argv[9]) == "--finish-write-batch";
-        if (!FINISH_WRITE_BATCH || DURATION_SEC <= 0 || SERVER_BATCH_SIZE_HINT <= 0)
-        {
-            fprintf(stderr, "Use --finish-write-batch with a positive duration and batch size.\n");
-            return 1;
-        }
-    }
     if (CLIENT_THREADS <= 0)
     {
         fprintf(stderr, "ERROR: client_threads must be > 0.\n");
@@ -733,13 +642,15 @@ int main(int argc, char* argv[])
     std::thread statsThread([&shared]() {
         int secIndex = 1;
 
-        while (!shared.stopRequested.load() && (!FINISH_WRITE_BATCH || secIndex <= DURATION_SEC))
+        while (!shared.stopRequested.load())
         {
             std::this_thread::sleep_until(
                 shared.startTime + std::chrono::seconds(secIndex));
 
             if (shared.stopRequested.load())
+            {
                 break;
+            }
 
             shared.stats.reportSecondWindow(shared.startTime, secIndex);
             secIndex++;
@@ -776,9 +687,7 @@ int main(int argc, char* argv[])
         }
     }
 
-    bool ioFailed = shared.stopRequested.load();
-    if (!FINISH_WRITE_BATCH || ioFailed)
-        shared.stopRequested.store(true);
+    shared.stopRequested.store(true);
 
     if (statsThread.joinable())
     {
@@ -794,15 +703,6 @@ int main(int argc, char* argv[])
     printf("Total sent:          %lu\n", (unsigned long)shared.totalSent.load());
     printf("Total ACKed:         %lu\n", (unsigned long)shared.totalAcked.load());
 
-    if (FINISH_WRITE_BATCH)
-    {
-        printf("[CLIENT_DRAIN] sent=%lu acked=%lu padding_writes=%lu\n",
-               (unsigned long)shared.totalSent.load(), (unsigned long)shared.totalAcked.load(),
-               (unsigned long)shared.paddingSent);
-        // The local runner already summarizes the measurement seconds. Avoid
-        // sorting the entire run again after all requests have been accounted for.
-        return ioFailed || shared.totalSent.load() != shared.totalAcked.load() ? 1 : 0;
-    }
     shared.stats.report(elapsed);
     shared.stats.reportLastWindow(60.0);
 
