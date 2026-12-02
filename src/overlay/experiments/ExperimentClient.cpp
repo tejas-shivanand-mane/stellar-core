@@ -7,6 +7,7 @@
 #include "overlay/CustomYCSBWorkload.h"
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
+#include "overlay/experiments/ShabdizOpWindow.h"
 #include "util/GlobalChecks.h"
 #include "util/Logging.h"
 #include <arpa/inet.h>
@@ -15,6 +16,16 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <thread>
+
+namespace stellar::experiment
+{
+ShabdizOpWindow&
+shabdizOpWindow()
+{
+    static ShabdizOpWindow window(SERVER_BATCH_SIZE);
+    return window;
+}
+}
 
 namespace stellar
 {
@@ -56,7 +67,8 @@ OverlayManagerImpl::startClientListener(int port)
 
     CLOG_INFO(Overlay, "Client listener started on port {}", port);
 
-    std::thread([this, port]() {
+    bool reply = mApp.getConfig().SEND_CUSTOM_MESSAGE;
+    std::thread([this, reply]() {
         while (true)
         {
             int clientFd = accept(g_clientListenerFd, nullptr, nullptr);
@@ -77,13 +89,13 @@ OverlayManagerImpl::startClientListener(int port)
 
             auto connection = std::make_shared<ClientAckStream>(clientFd);
             // One thread per client connection
-            std::thread([this, clientFd, connection]() {
+            std::thread([this, clientFd, connection, reply]() {
                 while (true)
                 {
                     // Read 4-byte length prefix
                     uint32_t lenNet = 0;
                     int n = recv(clientFd, &lenNet, 4, MSG_WAITALL);
-                    if (n <= 0)
+                    if (n != sizeof(lenNet))
                         break;
 
                     uint32_t len = ntohl(lenNet);
@@ -93,7 +105,7 @@ OverlayManagerImpl::startClientListener(int port)
                     //
                     std::string data(len, '\0');
                     n = recv(clientFd, &data[0], len, MSG_WAITALL);
-                    if (n <= 0)
+                    if (n != static_cast<int>(len))
                         break;
 
                     // Parse: requestId|singleTxn
@@ -144,6 +156,11 @@ OverlayManagerImpl::startClientListener(int port)
 
                         if (op == "READ")
                         {
+                            if (SHABDIZ_OP_WINDOW)
+                            {
+                                CLOG_WARNING(Overlay, "[CLIENT REJECT] Operation delivery requires writes");
+                                break;
+                            }
                             uint64_t ackNet = xdr::swap64le(requestId);
                             if (!connection->sendNetworkIds(&ackNet, 1))
                             {
@@ -164,6 +181,22 @@ OverlayManagerImpl::startClientListener(int port)
                     }
 
                     size_t queueSize = 0;
+                    if (SHABDIZ_OP_WINDOW)
+                    {
+                        if (txn.txnId != requestId)
+                            break;
+                        auto status = shabdizOpWindow().insert(std::move(txn), {requestId, connection}, reply);
+                        if (status == ShabdizOpWindow::Admission::Committed && reply)
+                        {
+                            uint64_t id = xdr::swap64le(requestId);
+                            if (!connection->sendNetworkIds(&id, 1))
+                                break;
+                        }
+                        if (status != ShabdizOpWindow::Admission::Ready)
+                            continue;
+                        queueSize = SERVER_BATCH_SIZE;
+                    }
+                    else
                     {
                         PendingClientRequest pending{{requestId, connection},
                                                      std::move(txn)};

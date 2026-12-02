@@ -85,7 +85,7 @@ def local_setup_text(source, root, repo):
     return text.replace('$STELLAR_CORE gen-seed', '"$STELLAR_CORE" gen-seed')
 
 
-def prepare_nodes(root, setup_source, repo, num_nodes, client_port):
+def prepare_nodes(root, setup_source, repo, num_nodes, client_port, extra_client_ports=()):
     root.mkdir(parents=True)
     (root / "localhost_ips.txt").write_text("127.0.0.1\n" * num_nodes)
     setup = root / "setup-local.sh"
@@ -112,7 +112,7 @@ def prepare_nodes(root, setup_source, repo, num_nodes, client_port):
         http = int(re.search(r"^HTTP_PORT=(\d+)", text, re.MULTILINE)[1])
         ports.extend([peer, http])
         configs.append((cfg, http))
-    check_ports(ports + [client_port])
+    check_ports(ports + [client_port, *extra_client_ports])
     # The generator's init branch continues on new-db failure. Check each command here.
     for cfg, _ in configs:
         command([repo / "src/stellar-core", "new-db", "--conf", cfg], cfg.parent,
@@ -120,7 +120,7 @@ def prepare_nodes(root, setup_source, repo, num_nodes, client_port):
     return configs
 
 
-def wait_for_network(replicas, configs, native, client_port, timeout):
+def wait_for_network(replicas, configs, native, client_port, timeout, extra_client_ports=()):
     expected = [set(re.findall(r'^PUBLIC_KEY\s*=\s*"([^"]+)"', cfg.read_text(), re.M))
                 for cfg, _ in configs]
     if any(len(keys) != len(configs) - 1 for keys in expected):
@@ -144,9 +144,11 @@ def wait_for_network(replicas, configs, native, client_port, timeout):
                 ready = False
                 break
         if ready:
-            log = configs[0][0].parent / "stellar-core.log"
-            if native or (log.exists() and f"Client listener started on port {client_port}" in
-                          log.read_text(errors="replace")):
+            listeners = zip(configs, [client_port, *extra_client_ports])
+            if native or all((cfg.parent / "stellar-core.log").exists() and
+                             f"Client listener started on port {port}" in
+                             (cfg.parent / "stellar-core.log").read_text(errors="replace")
+                             for (cfg, _), port in listeners):
                 return
         time.sleep(0.3)
     raise TimeoutError("Timed out waiting for authenticated peers or the ingress listener")

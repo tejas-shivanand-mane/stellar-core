@@ -5,11 +5,13 @@
 #include <condition_variable>
 #include <chrono>
 #include <map>
+#include <set>
 #include <vector>
 #include <algorithm>
 #include <numeric>
 #include <cstring>
 #include <cerrno>
+#include <charconv>
 #include <atomic>
 #include <memory>
 #include <sys/socket.h>
@@ -79,6 +81,8 @@ sendAll(int fd, const void* data, size_t len)
     {
         ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
 
+        if (n < 0 && errno == EINTR)
+            continue;
         if (n <= 0)
         {
             return false;
@@ -306,6 +310,8 @@ struct SharedState
 {
     std::string leaderIp;
     int port;
+    std::vector<std::pair<std::string, int>> replicas;
+    std::atomic<bool> failed{false};
 
     std::chrono::steady_clock::time_point startTime;
 
@@ -316,12 +322,25 @@ struct SharedState
     std::atomic<uint64_t> totalAcked{0};
 
     std::atomic<bool> stopRequested{false};
+    // Registered before worker threads start. Wake workers on sibling socket failure.
+    std::vector<std::pair<std::mutex*, std::condition_variable*>> waiters;
+    void fail()
+    {
+        failed = true;
+        stopRequested = true;
+        for (auto const& [mutex, waiter] : waiters)
+        {
+            std::lock_guard<std::mutex> lock(*mutex);
+            waiter->notify_all();
+        }
+    }
 };
 
 struct ClientWorker
 {
     int workerId;
     int fd = -1;
+    std::vector<int> replicaFds;
 
     SharedState* shared = nullptr;
 
@@ -332,49 +351,46 @@ struct ClientWorker
 
     std::atomic<bool> done{false};
 
-    bool connectToLeader()
+    int connectToReplica(std::string const& ip, int port)
     {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
+        int socketFd = socket(AF_INET, SOCK_STREAM, 0);
 
-        if (fd < 0)
+        if (socketFd < 0)
         {
             perror("socket");
-            return false;
+            return -1;
         }
 
         int noDelay = 1;
-        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
+        if (setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY,
                        &noDelay, sizeof(noDelay)) < 0)
         {
             perror("setsockopt TCP_NODELAY");
-            close(fd);
-            fd = -1;
-            return false;
+            close(socketFd);
+            return -1;
         }
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_port   = htons(shared->port);
+        addr.sin_port   = htons(port);
 
-        if (inet_pton(AF_INET, shared->leaderIp.c_str(), &addr.sin_addr) != 1)
+        if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1)
         {
             fprintf(stderr, "Worker %d: invalid IP address: %s\n",
-                    workerId, shared->leaderIp.c_str());
-            close(fd);
-            fd = -1;
-            return false;
+                    workerId, ip.c_str());
+            close(socketFd);
+            return -1;
         }
 
-        if (connect(fd, (sockaddr*)&addr, sizeof(addr)) < 0)
+        if (connect(socketFd, (sockaddr*)&addr, sizeof(addr)) < 0)
         {
             fprintf(stderr, "Worker %d: failed to connect to %s:%d\n",
-                    workerId, shared->leaderIp.c_str(), shared->port);
-            close(fd);
-            fd = -1;
-            return false;
+                    workerId, ip.c_str(), port);
+            close(socketFd);
+            return -1;
         }
 
-        return true;
+        return socketFd;
     }
 
     bool reserveRequest(uint64_t& requestId)
@@ -418,9 +434,21 @@ struct ClientWorker
             inFlight[requestId] = sendTime;
         }
 
-        bool ok =
-            sendAll(fd, &lenNet, 4) &&
-            sendAll(fd, data.data(), data.size());
+        bool ok;
+        if (stellar::experiment::SHABDIZ_OP_WINDOW)
+        {
+            // One frame per operation. Every replica gets the same serialized bytes.
+            data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
+            ok = sendAll(fd, data.data(), data.size());
+            for (int replica : replicaFds)
+            {
+                if (!ok)
+                    break;
+                ok = sendAll(replica, data.data(), data.size());
+            }
+        }
+        else
+            ok = sendAll(fd, &lenNet, 4) && sendAll(fd, data.data(), data.size());
 
         if (!ok)
         {
@@ -429,8 +457,7 @@ struct ClientWorker
                 inFlight.erase(requestId);
             }
 
-            shared->stopRequested.store(true);
-            cv.notify_one();
+            shared->fail();
             return false;
         }
 
@@ -466,9 +493,23 @@ struct ClientWorker
 
     void run()
     {
-        if (!connectToLeader())
+        fd = connectToReplica(shared->leaderIp, shared->port);
+        for (auto const& [ip, port] : shared->replicas)
         {
-            shared->stopRequested.store(true);
+            if (fd < 0)
+                break;
+            int replica = connectToReplica(ip, port);
+            if (replica < 0)
+                break;
+            replicaFds.push_back(replica);
+        }
+        if (fd < 0 || replicaFds.size() != shared->replicas.size())
+        {
+            shared->fail();
+            if (fd >= 0)
+                close(fd);
+            for (int replica : replicaFds)
+                close(replica);
             return;
         }
 
@@ -490,7 +531,13 @@ struct ClientWorker
                     received += n;
                 }
                 if (received != sizeof(ackNet))
+                {
+                    if (!done.load())
+                    {
+                        shared->fail();
+                    }
                     break;
+                }
 
                 onAck(be64toh(ackNet));
             }
@@ -500,7 +547,7 @@ struct ClientWorker
         {
             uint64_t requestId = 0;
 
-            if (!reserveRequest(requestId))
+            if (!stellar::experiment::SHABDIZ_OP_WINDOW && !reserveRequest(requestId))
             {
                 break;
             }
@@ -518,6 +565,9 @@ struct ClientWorker
                     break;
                 }
             }
+
+            if (stellar::experiment::SHABDIZ_OP_WINDOW && !reserveRequest(requestId))
+                break;
 
             if (!sendRequest(requestId))
             {
@@ -543,6 +593,8 @@ struct ClientWorker
             shutdown(fd, SHUT_RDWR);
         }
 
+        for (int replica : replicaFds)
+            close(replica);
         if (ackThread.joinable())
         {
             ackThread.join();
@@ -563,7 +615,7 @@ int main(int argc, char* argv[])
         fprintf(stderr,
             "Usage: client <leader_ip> <port> "
             "<max_in_flight_per_thread> <total_requests> <server_batch_size_hint> "
-            "[duration_sec] [send_interval_us] [client_threads]\n"
+            "[duration_sec] [send_interval_us] [client_threads] [replica_ip:port ...]\n"
             "Example fixed requests: ./client 10.128.0.5 12000 1000 100000 100 0 0 8\n"
             "Example duration run:   ./client 10.128.0.5 12000 1000 100000 100 60 0 8\n");
 
@@ -593,6 +645,38 @@ int main(int argc, char* argv[])
     {
         CLIENT_THREADS = std::stoi(argv[8]);
     }
+
+    auto const& delivery = stellar::experiment::SHABDIZ_OP_DELIVERY;
+    if (delivery != "off" && stellar::experiment::currentWorkload != stellar::experiment::WORKLOAD_W)
+    {
+        fprintf(stderr, "Operation delivery requires WORKLOAD_W.\n");
+        return 1;
+    }
+    if ((delivery == "all" && argc < 10) || (delivery != "all" && argc > 9))
+    {
+        fprintf(stderr, "All-replica delivery requires additional replica IPv4:port arguments after client_threads.\n");
+        return 1;
+    }
+    std::set<std::pair<std::string, int>> seen{{shared.leaderIp, shared.port}};
+    for (int i = 9; i < argc; ++i)
+    {
+        std::string endpoint(argv[i]);
+        auto sep = endpoint.find(':');
+        if (sep == std::string::npos)
+            return 1;
+        auto ip = endpoint.substr(0, sep);
+        int port = 0;
+        auto first = endpoint.data() + sep + 1;
+        auto end = endpoint.data() + endpoint.size();
+        auto result = std::from_chars(first, end, port);
+        if (result.ec != std::errc{} || result.ptr != end || port < 1 || port > 65535 || !seen.emplace(ip, port).second)
+            return 1;
+        shared.replicas.emplace_back(ip, port);
+    }
+    if (delivery != "off")
+        printf("[CLIENT OP DELIVERY] mode=%s replicas=%zu ack_sources=1\n",
+               delivery.c_str(), seen.size());
+    fflush(stdout);
 
     if (CLIENT_THREADS <= 0)
     {
@@ -638,6 +722,13 @@ int main(int argc, char* argv[])
            SEND_INTERVAL_US);
 
     shared.startTime = std::chrono::steady_clock::now();
+    if (delivery != "off")
+    {
+        auto wall = std::chrono::system_clock::now().time_since_epoch();
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(wall).count();
+        printf("[CLIENT OP START] unix_us=%lld\n", static_cast<long long>(us));
+        fflush(stdout);
+    }
 
     std::thread statsThread([&shared]() {
         int secIndex = 1;
@@ -669,6 +760,7 @@ int main(int argc, char* argv[])
         worker->workerId = i;
         worker->shared = &shared;
 
+        shared.waiters.emplace_back(&worker->mu, &worker->cv);
         workers.push_back(std::move(worker));
     }
 
@@ -706,5 +798,5 @@ int main(int argc, char* argv[])
     shared.stats.report(elapsed);
     shared.stats.reportLastWindow(60.0);
 
-    return 0;
+    return shared.failed.load() ? 1 : 0;
 }

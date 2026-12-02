@@ -265,6 +265,16 @@ inline const int FORCE_COLLECT_AFTER_SEC = static_cast<int>(detail::number(
     0, std::numeric_limits<int>::max()));
 inline const bool SHABDIZ_FORWARD_AHEAD = detail::boolean(
     "STELLAR_EXPERIMENT_SHABDIZ_FORWARD_AHEAD", false);
+// The matched local delivery experiment uses one write client with process-wide IDs.
+inline const std::string SHABDIZ_OP_DELIVERY = [] {
+    auto raw = std::getenv("STELLAR_EXPERIMENT_SHABDIZ_OP_DELIVERY");
+    std::string mode = raw ? raw : "off";
+    if (mode != "off" && (PROTOCOL != "shabdiz" || (mode != "ingress" && mode != "all")))
+        throw std::invalid_argument("Invalid Shabdiz operation delivery mode: " + mode);
+    return mode;
+}();
+inline const bool SHABDIZ_OP_WINDOW = SHABDIZ_OP_DELIVERY != "off";
+inline const bool SHABDIZ_OP_BROADCAST = SHABDIZ_OP_DELIVERY == "all";
 // Delay from the first application commit to a five-second diagnostic capture.
 inline const int SHABDIZ_TRACE_AFTER_SEC = static_cast<int>(detail::number(
     "STELLAR_EXPERIMENT_SHABDIZ_TRACE_AFTER_SEC", 0, 0, 86400));
