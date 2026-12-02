@@ -435,7 +435,7 @@ struct ClientWorker
         }
 
         bool ok;
-        if (stellar::experiment::SHABDIZ_OP_WINDOW)
+        if (stellar::experiment::CLIENT_OP_WINDOW)
         {
             // One frame per operation. Every replica gets the same serialized bytes.
             data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
@@ -547,7 +547,7 @@ struct ClientWorker
         {
             uint64_t requestId = 0;
 
-            if (!stellar::experiment::SHABDIZ_OP_WINDOW && !reserveRequest(requestId))
+            if (!stellar::experiment::CLIENT_OP_WINDOW && !reserveRequest(requestId))
             {
                 break;
             }
@@ -566,7 +566,7 @@ struct ClientWorker
                 }
             }
 
-            if (stellar::experiment::SHABDIZ_OP_WINDOW && !reserveRequest(requestId))
+            if (stellar::experiment::CLIENT_OP_WINDOW && !reserveRequest(requestId))
                 break;
 
             if (!sendRequest(requestId))
@@ -646,7 +646,7 @@ int main(int argc, char* argv[])
         CLIENT_THREADS = std::stoi(argv[8]);
     }
 
-    auto const& delivery = stellar::experiment::SHABDIZ_OP_DELIVERY;
+    auto const& delivery = stellar::experiment::CLIENT_OP_DELIVERY;
     if (delivery != "off" && stellar::experiment::currentWorkload != stellar::experiment::WORKLOAD_W)
     {
         fprintf(stderr, "Operation delivery requires WORKLOAD_W.\n");

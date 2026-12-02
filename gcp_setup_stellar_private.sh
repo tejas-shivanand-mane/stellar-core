@@ -54,7 +54,9 @@ if [ "$1" == "start" ]; then
         SEED_FILE="$NODE_DIR/node.seed"
 
         echo "Generating seed for $NODE..."
-        if ! $STELLAR_CORE gen-seed > "$SEED_FILE"; then
+        if [[ -n ${2:-} ]]; then
+            cp -- "$2/$NODE.seed" "$SEED_FILE"
+        elif ! "$STELLAR_CORE" gen-seed > "$SEED_FILE"; then
             echo "ERROR: Failed to generate seed for $NODE." >&2
             exit 1
         fi

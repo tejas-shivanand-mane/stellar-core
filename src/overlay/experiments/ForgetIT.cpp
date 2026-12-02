@@ -7,6 +7,7 @@
 #include "main/Config.h"
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include "util/Logging.h"
 #include "xdrpp/marshal.h"
 
@@ -140,6 +141,45 @@ decodeForgetPacket(ForgetITPacket& packet, uint64_t seq, ForgetITWire const& lin
 }
 
 void
+OverlayManagerImpl::forwardForgetITClientWork(uint64_t seq)
+{
+    if (CLIENT_OP_BROADCAST || !mApp.getConfig().SEND_CUSTOM_MESSAGE ||
+        normalLeader(seq) == mApp.getConfig().NODE_SEED.getPublicKey())
+        return;
+    auto it = mNormalWork.find(seq);
+    if (it == mNormalWork.end() ||
+        it->second.forwarded != std::chrono::steady_clock::time_point{})
+        return;
+    if (normalSendWork(normalLeader(seq), seq, it->second.data, sha256(it->second.data)))
+        it->second.forwarded = std::chrono::steady_clock::now();
+}
+
+void
+OverlayManagerImpl::stageForgetITClientWork()
+{
+    if (!g_clientListenerActive)
+        return;
+    TransactionBatch batch;
+    while (clientOpWindow().take(batch))
+    {
+        auto seq = batch.transactions.front().txnId / SERVER_BATCH_SIZE + 1;
+        mNormalWork.try_emplace(seq, NormalWork{batch.serialize()});
+        // Work can arrive after the ingress voted for the parent.
+        if (seq == mNormalExecuted + 2 && !CLIENT_OP_BROADCAST)
+        {
+            auto parent = mNormalSlots.find(seq - 1);
+            if (parent != mNormalSlots.end() && parent->second.forget)
+            {
+                auto const& state = parent->second.forget->state();
+                auto view = state.views.find(1);
+                if (state.view == 1 && view != state.views.end() && view->second.vote1)
+                    forwardForgetITClientWork(seq);
+            }
+        }
+    }
+}
+
+void
 OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
 {
     std::array<std::shared_ptr<StellarMessage>, 4> packets{};
@@ -147,6 +187,27 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
     bool vote = isDataVote(msg);
     bool bind = advertisesValue(msg);
     bool sameGuard = msg.guard.tag == Forget::Value::Data && msg.guard == msg.value;
+    if (CLIENT_OP_WINDOW && seq % 17 == 0 && msg.view == 1)
+    {
+        auto wall = std::chrono::system_clock::now().time_since_epoch();
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(wall).count();
+        if (msg.kind == Forget::Prepare && seq == mNormalExecuted + 1 &&
+            mForgetEligibleAt != std::chrono::steady_clock::time_point{})
+        {
+            auto wait = std::chrono::steady_clock::now() - mForgetEligibleAt;
+            CLOG_INFO(Overlay, "[FORGET-IT OP PROPOSAL] view={} block={} unix_us={} eligible_wait_us={}",
+                      seq, binToHex(sha256(msg.value.data)), us,
+                      std::chrono::duration_cast<std::chrono::microseconds>(wait).count());
+            mForgetEligibleAt = {};
+        }
+        if (msg.kind == Forget::Vote2 && isDataVote(msg) && mApp.getConfig().SEND_CUSTOM_MESSAGE &&
+            seq > mForgetTimedVote)
+        {
+            mForgetTimedVote = seq;
+            CLOG_INFO(Overlay, "[FORGET-IT OP VOTE2] view={} block={} unix_us={}",
+                      seq, binToHex(sha256(msg.value.data)), us);
+        }
+    }
     for (auto const& [id, peer] : getAuthenticatedPeers())
     {
         if (!mNormalMembers.count(id))
@@ -173,6 +234,9 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
             link.sent = {seq, advertised};
         }
     }
+    if (CLIENT_OP_WINDOW && msg.view == 1 && msg.kind == Forget::Vote1 &&
+        seq == mNormalExecuted + 1)
+        forwardForgetITClientWork(seq + 1);
     mForgetLastAdvertised = mNormalExecuted;
 }
 
@@ -262,7 +326,8 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
             return value.valid() &&
                    (value.tag != Forget::Value::Data ||
                     (value.data.size() <= 90000 &&
-                     mNormalBatches.get(value.data)));
+                     mNormalBatches.get(value.data) &&
+                     (!CLIENT_OP_WINDOW || clientOpGroup(value.data, SERVER_BATCH_SIZE) == seq - 1)));
         };
         if (!msg.view || msg.kind < Forget::Prepare ||
             msg.kind > Forget::Echo3 || !valid(msg.value) || !valid(msg.guard))
@@ -297,7 +362,7 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
             !(normalLeader(seq) == mApp.getConfig().NODE_SEED.getPublicKey()) &&
             ((msg.kind == Forget::Vote1 && msg.guard.tag == Forget::Value::Bottom) ||
              (msg.kind == Forget::Vote2 && msg.guard.tag == Forget::Value::Safe));
-        if (mNormalLeader && !mApp.getConfig().SEND_CUSTOM_MESSAGE &&
+        if (mNormalLeader && (!mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) &&
             msg.view == 1 && msg.value.tag == Forget::Value::Data &&
             (proposal || ingressVote))
             startForgetIT(seq, msg.value.data);
@@ -359,7 +424,7 @@ OverlayManagerImpl::tickForgetIT()
     {
         if (slot.forget)
             instances.push_back(seq);
-        else if (seq == mNormalExecuted + 1 && mNormalLeader &&
+        else if (!CLIENT_OP_BROADCAST && seq == mNormalExecuted + 1 && mNormalLeader &&
                  !mApp.getConfig().SEND_CUSTOM_MESSAGE &&
                  !slot.forgetEarly.empty() && now >= slot.forgetInputRetryAt)
         {

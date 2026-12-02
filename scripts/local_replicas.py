@@ -85,12 +85,12 @@ def local_setup_text(source, root, repo):
     return text.replace('$STELLAR_CORE gen-seed', '"$STELLAR_CORE" gen-seed')
 
 
-def prepare_nodes(root, setup_source, repo, num_nodes, client_port, extra_client_ports=()):
+def prepare_nodes(root, setup_source, repo, num_nodes, client_port, extra_client_ports=(), seed_dir=None):
     root.mkdir(parents=True)
     (root / "localhost_ips.txt").write_text("127.0.0.1\n" * num_nodes)
     setup = root / "setup-local.sh"
     setup.write_text(local_setup_text(setup_source, root, repo))
-    command(["bash", setup, "start"], root, root / "setup.log")
+    command(["bash", setup, "start", *([seed_dir] if seed_dir is not None else [])], root, root / "setup.log")
     configs, ports = [], []
     for i in range(1, num_nodes + 1):
         cfg = root / "nodes" / f"node{i}" / "stellar-core.cfg"

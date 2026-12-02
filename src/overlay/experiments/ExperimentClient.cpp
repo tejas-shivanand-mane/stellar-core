@@ -7,7 +7,7 @@
 #include "overlay/CustomYCSBWorkload.h"
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
-#include "overlay/experiments/ShabdizOpWindow.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include "util/GlobalChecks.h"
 #include "util/Logging.h"
 #include <arpa/inet.h>
@@ -19,10 +19,10 @@
 
 namespace stellar::experiment
 {
-ShabdizOpWindow&
-shabdizOpWindow()
+ClientOpWindow&
+clientOpWindow()
 {
-    static ShabdizOpWindow window(SERVER_BATCH_SIZE);
+    static ClientOpWindow window(SERVER_BATCH_SIZE);
     return window;
 }
 }
@@ -156,7 +156,7 @@ OverlayManagerImpl::startClientListener(int port)
 
                         if (op == "READ")
                         {
-                            if (SHABDIZ_OP_WINDOW)
+                            if (CLIENT_OP_WINDOW)
                             {
                                 CLOG_WARNING(Overlay, "[CLIENT REJECT] Operation delivery requires writes");
                                 break;
@@ -181,18 +181,18 @@ OverlayManagerImpl::startClientListener(int port)
                     }
 
                     size_t queueSize = 0;
-                    if (SHABDIZ_OP_WINDOW)
+                    if (CLIENT_OP_WINDOW)
                     {
                         if (txn.txnId != requestId)
                             break;
-                        auto status = shabdizOpWindow().insert(std::move(txn), {requestId, connection}, reply);
-                        if (status == ShabdizOpWindow::Admission::Committed && reply)
+                        auto status = clientOpWindow().insert(std::move(txn), {requestId, connection}, reply);
+                        if (status == ClientOpWindow::Admission::Committed && reply)
                         {
                             uint64_t id = xdr::swap64le(requestId);
                             if (!connection->sendNetworkIds(&id, 1))
                                 break;
                         }
-                        if (status != ShabdizOpWindow::Admission::Ready)
+                        if (status != ClientOpWindow::Admission::Ready)
                             continue;
                         queueSize = SERVER_BATCH_SIZE;
                     }

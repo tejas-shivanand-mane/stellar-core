@@ -13,7 +13,7 @@
 #include "overlay/ShabdizTimeout.h"
 #include "overlay/ShabdizVoteWire.h"
 #include "overlay/experiments/ExperimentState.h"
-#include "overlay/experiments/ShabdizOpWindow.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include "scp/LocalNode.h"
 #include "util/Logging.h"
 #include "xdrpp/marshal.h"
@@ -223,25 +223,8 @@ struct ShabdizRuntime
         auto result = parseShabdizBatch(data, SERVER_BATCH_SIZE);
         if (!result)
             return nullptr;
-        if (SHABDIZ_OP_WINDOW)
-        {
-            // The matched benchmark has one client ID space. Check canonical,
-            // disjoint groups before an incoming block can advance its window.
-            std::string_view rest(data);
-            auto expected = std::stoull(data);
-            if (expected % SERVER_BATCH_SIZE)
-                return nullptr;
-            for (size_t i = 0; i < result->size(); ++i)
-            {
-                auto endId = rest.find(':');
-                uint64_t id;
-                auto parsedId = std::from_chars(rest.data(), rest.data() + endId, id);
-                if (parsedId.ec != std::errc{} || id != expected++)
-                    return nullptr;
-                if (i + 1 < result->size())
-                    rest.remove_prefix(rest.find('|') + 1);
-            }
-        }
+        if (CLIENT_OP_WINDOW && !clientOpGroup(data, SERVER_BATCH_SIZE))
+            return nullptr;
         it = parsed.emplace(id, std::move(*result)).first;
         parsedOrder.push_back(id);
         while (parsed.size() > BLOCK_CACHE_SIZE)
@@ -316,7 +299,7 @@ struct ShabdizRuntime
     std::optional<std::string>
     nextData(Hash const& parent)
     {
-        if (SHABDIZ_OP_WINDOW && engine->view() % 17 == 0 &&
+        if (CLIENT_OP_WINDOW && engine->view() % 17 == 0 &&
             timingView != engine->view() && engine->fastProposalParent() == parent)
         {
             timingView = engine->view();
@@ -381,12 +364,12 @@ OverlayManagerImpl::initializePaperShabdiz()
               "archive_memory_blocks={} forward_ahead={}",
               r->members.size(), r->engine->quorum(), !SHABDIZ_FAST_PATH_ONLY,
               SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE, SHABDIZ_FORWARD_AHEAD);
-    if (SHABDIZ_OP_WINDOW)
+    if (CLIENT_OP_WINDOW)
     {
         if (currentWorkload != WORKLOAD_W)
             throw std::invalid_argument("Shabdiz operation delivery requires WORKLOAD_W");
         CLOG_INFO(Overlay, "[SHABDIZ OP DELIVERY] mode={} port={} ack_node={}",
-                  SHABDIZ_OP_DELIVERY, CLIENT_PORT, cfg.SEND_CUSTOM_MESSAGE);
+                  CLIENT_OP_DELIVERY, CLIENT_PORT, cfg.SEND_CUSTOM_MESSAGE);
     }
     if (cfg.SEND_CUSTOM_MESSAGE)
     {
@@ -407,7 +390,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
         return;
     r.pumping = true;
     auto reset = gsl::finally([&r]() { r.pumping = false; });
-    if (SHABDIZ_OP_WINDOW && mApp.getConfig().SEND_CUSTOM_MESSAGE)
+    if (CLIENT_OP_WINDOW && mApp.getConfig().SEND_CUSTOM_MESSAGE)
     {
         auto prepared = r.engine->prepared();
         if (prepared.view && prepared.view % 17 == 0 && r.timingPrepared != prepared.view)
@@ -441,8 +424,8 @@ OverlayManagerImpl::pumpPaperShabdiz()
             auto id = sha256(b.data);
             size_t appliedTxns = 0;
             // The client request sequence also covers late replays beyond the block cache.
-            auto group = SHABDIZ_OP_WINDOW ? std::stoull(b.data) / SERVER_BATCH_SIZE : 0;
-            bool executed = SHABDIZ_OP_WINDOW ? shabdizOpWindow().executed(group) : r.executed(id);
+            auto group = CLIENT_OP_WINDOW ? std::stoull(b.data) / SERVER_BATCH_SIZE : 0;
+            bool executed = CLIENT_OP_WINDOW ? clientOpWindow().executed(group) : r.executed(id);
             if (!executed)
             {
                 auto batch = r.batch(b.data, id);
@@ -451,10 +434,10 @@ OverlayManagerImpl::pumpPaperShabdiz()
                 applyExperimentBatch(*batch, g_kvStore);
                 appliedTxns = batch->size();
                 r.archive.put("e-" + binToHex(id), {});
-                if (SHABDIZ_OP_WINDOW)
+                if (CLIENT_OP_WINDOW)
                 {
                     // Every replica constructs a group from consecutive request IDs.
-                    auto pending = shabdizOpWindow().finish(group);
+                    auto pending = clientOpWindow().finish(group);
                     if (!pending.empty())
                         r.localAcks[id] = std::move(pending);
                 }
@@ -498,7 +481,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
     }
     // Forward-ahead assigns one batch to each known fast proposer, even if
     // more batches are queued for later rotations.
-    bool hasLocalWork = !SHABDIZ_OP_BROADCAST && !r.localAcks.empty();
+    bool hasLocalWork = !CLIENT_OP_BROADCAST && !r.localAcks.empty();
     bool targetFastLeader = hasLocalWork &&
                             (SHABDIZ_FORWARD_AHEAD || r.localAcks.size() <= 2);
     auto parent = targetFastLeader ? r.engine->fastProposalParent() : std::nullopt;
@@ -542,7 +525,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
                       out.message.kind == PaperShabdiz::Kind::Collect ? "collect" : "proposal",
                       std::chrono::duration_cast<std::chrono::microseconds>(now).count());
         }
-        if (SHABDIZ_OP_WINDOW && out.message.kind == PaperShabdiz::Kind::FastProposal &&
+        if (CLIENT_OP_WINDOW && out.message.kind == PaperShabdiz::Kind::FastProposal &&
             r.timingView == out.message.view)
         {
             auto wait = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - r.eligibleAt);
@@ -719,7 +702,7 @@ OverlayManagerImpl::tickPaperShabdiz()
             return;
         r.started = true;
         r.retry = Clock::now() + std::chrono::seconds(1);
-        if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || SHABDIZ_OP_BROADCAST) && !g_clientListenerActive)
+        if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && !g_clientListenerActive)
             startClientListener(CLIENT_PORT);
         r.engine->start();
         CLOG_INFO(Overlay,
@@ -728,12 +711,12 @@ OverlayManagerImpl::tickPaperShabdiz()
     }
     // SEND_CUSTOM_MESSAGE remains the client ingress selector, not leader(v).
     // Queue full batches locally for the routing decision in the pump.
-    if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || SHABDIZ_OP_BROADCAST) && g_clientListenerActive)
+    if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && g_clientListenerActive)
     {
         TransactionBatch batch;
         std::vector<ClientAck> acks;
         Clock::time_point filledAt;
-        while (SHABDIZ_OP_WINDOW ? shabdizOpWindow().take(batch) :
+        while (CLIENT_OP_WINDOW ? clientOpWindow().take(batch) :
                tryBuildServerBatch(batch, acks, r.trace ? &filledAt : nullptr))
         {
             auto data = batch.serialize();
@@ -743,7 +726,7 @@ OverlayManagerImpl::tickPaperShabdiz()
             if (r.trace)
                 r.trace->record(*r.engine, "batch_built", WORK_BATCH, 0, id, r.self, {}, {}, filledAt);
             bool added = r.addWork(id, data);
-            if (!added && SHABDIZ_OP_WINDOW)
+            if (!added && CLIENT_OP_WINDOW)
                 continue;
             // The ingress routing table also marks locally submitted work.
             // In the operation experiment the window owns ACKs until execution.
@@ -871,7 +854,7 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
         return;
     if (p.kind == WORK_BATCH)
     {
-        if (SHABDIZ_OP_BROADCAST || !(p.origin == sender) || p.hasBlock || !p.dependencies.empty() ||
+        if (CLIENT_OP_BROADCAST || !(p.origin == sender) || p.hasBlock || !p.dependencies.empty() ||
             !p.selected.empty() || sha256(p.data) != p.blockHash ||
             !r.batch(p.data, p.blockHash))
             return;

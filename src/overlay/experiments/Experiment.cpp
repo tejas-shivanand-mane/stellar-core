@@ -347,7 +347,7 @@ OverlayManagerImpl::tickExperiment()
         // Strict condition: start only after all nodes are connected.
         if (authenticatedPeers == expectedPeers)
         {
-            if (mApp.getConfig().SEND_CUSTOM_MESSAGE && !ENABLE_SCP_TRACKING &&
+            if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && !ENABLE_SCP_TRACKING &&
                 !g_clientListenerActive)
             {
                 startClientListener(CLIENT_PORT);
@@ -375,7 +375,7 @@ OverlayManagerImpl::tickExperiment()
     // This prevents the startup race where prop() runs before the client queue
     // has enough requests.
     if (shabdiz_start == 1 &&
-        ((mApp.getConfig().SEND_CUSTOM_MESSAGE && g_clientListenerActive) ||
+        (((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && g_clientListenerActive) ||
          TETRABFT_MODE || SIMPLE_IT_MODE))
     {
         if (normalPathEnabled())
@@ -408,6 +408,12 @@ OverlayManagerImpl::prop()
                shortID, txn_count, latestCommittedView, currentView,
                clientQueueSize);
 
+    if (FORGET_IT_MODE && CLIENT_OP_WINDOW)
+    {
+        stageForgetITClientWork();
+        normalProp();
+        return;
+    }
     if (TETRABFT_MODE || SIMPLE_IT_MODE)
     {
         normalProp();

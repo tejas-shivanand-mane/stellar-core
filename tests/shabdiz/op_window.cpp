@@ -1,16 +1,23 @@
 // One client, interleaved connections, and local commits racing socket delivery.
-#include "overlay/experiments/ShabdizOpWindow.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include <cassert>
 #include <chrono>
 #include <future>
 
-using stellar::experiment::ShabdizOpWindow;
+using stellar::experiment::ClientOpWindow;
 
 int
 main()
 {
-    using Status = ShabdizOpWindow::Admission;
-    ShabdizOpWindow window(2);
+    using stellar::experiment::clientOpGroup;
+    assert(clientOpGroup("2:UPDATE k x:0:a|3:UPDATE k y:1:b", 2) == 1);
+    assert(!clientOpGroup("2:x|2:y", 2));
+    assert(!clientOpGroup("1:x|2:y", 2));
+    assert(!clientOpGroup("2:x", 2));
+    assert(!clientOpGroup("2:x|3:y|4:z", 2));
+    assert(!clientOpGroup("18446744073709551616:x", 1));
+    using Status = ClientOpWindow::Admission;
+    ClientOpWindow window(2);
     auto insert = [&](uint64_t id) {
         return window.insert({id, "UPDATE k v", 0, "client"}, {id, {}}, true);
     };

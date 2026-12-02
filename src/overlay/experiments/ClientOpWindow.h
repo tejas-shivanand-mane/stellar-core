@@ -2,14 +2,47 @@
 #pragma once
 #include "overlay/CustomProtocolTypes.h"
 #include "overlay/experiments/ClientAckStream.h"
+#include <charconv>
 #include <condition_variable>
+#include <optional>
+#include <string_view>
 #include <map>
 #include <mutex>
 #include <set>
 
 namespace stellar::experiment
 {
-class ShabdizOpWindow
+// Both protocols use exactly the same operation groups even if different
+// client threads reach different replicas first.
+inline std::optional<uint64_t>
+clientOpGroup(std::string_view bytes, size_t size)
+{
+    if (!size)
+        return {};
+    uint64_t first = 0;
+    for (size_t i = 0; i < size; ++i)
+    {
+        auto colon = bytes.find(':');
+        auto next = bytes.find('|');
+        if (colon == bytes.npos || colon > next ||
+            (next == bytes.npos) != (i + 1 == size))
+            return {};
+        uint64_t id;
+        auto end = bytes.data() + colon;
+        auto result = std::from_chars(bytes.data(), end, id);
+        if (result.ec != std::errc{} || result.ptr != end)
+            return {};
+        if (i == 0)
+            first = id;
+        if (first % size || id < first || id - first != i)
+            return {};
+        if (next != bytes.npos)
+            bytes.remove_prefix(next + 1);
+    }
+    return first / size;
+}
+
+class ClientOpWindow
 {
     struct Group
     {
@@ -25,7 +58,7 @@ class ShabdizOpWindow
     std::condition_variable mSpace;
 
   public:
-    explicit ShabdizOpWindow(size_t size) : mSize(size) {}
+    explicit ClientOpWindow(size_t size) : mSize(size) {}
     enum class Admission { Buffered, Ready, Committed };
 
     Admission
@@ -106,5 +139,5 @@ class ShabdizOpWindow
     }
 };
 
-ShabdizOpWindow& shabdizOpWindow();
+ClientOpWindow& clientOpWindow();
 }

@@ -7,6 +7,7 @@
 #include "main/Config.h"
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include "scp/LocalNode.h"
 #include "util/GlobalChecks.h"
 #include "util/Logging.h"
@@ -40,6 +41,13 @@ OverlayManagerImpl::initializeNormalPath()
         mNormalQuorum = mNormalMembers.size() - (mNormalMembers.size() - 1) / 3;
         if (FORGET_IT_MODE)
         {
+            if (CLIENT_OP_WINDOW)
+            {
+                if (currentWorkload != WORKLOAD_W)
+                    throw std::invalid_argument("Forget-IT operation delivery requires WORKLOAD_W");
+                CLOG_INFO(Overlay, "[FORGET-IT OP DELIVERY] mode={} port={} ack_node={}",
+                          CLIENT_OP_DELIVERY, CLIENT_PORT, cfg.SEND_CUSTOM_MESSAGE);
+            }
             if (cfg.SEND_CUSTOM_MESSAGE)
                 setForgetITIngress(cfg.NODE_SEED.getPublicKey());
             mForgetProgress.emplace(mNormalLeaders);
@@ -207,7 +215,7 @@ OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
                                       NodeID const& sender)
 {
     auto seq = cm.view;
-    if (!seq || !mNormalMembers.count(sender))
+    if (CLIENT_OP_BROADCAST || !seq || !mNormalMembers.count(sender))
         return;
     // An empty Forget-IT work packet requests the input for a stalled
     // instance. Reply only to the requesting replica, even after local commit.
@@ -241,6 +249,8 @@ OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
     if (sha256(cm.data) != cm.blockHash ||
         (!(TETRABFT_MODE && cm.data.empty()) && !mNormalBatches.get(cm.data)))
         return;
+    if (CLIENT_OP_WINDOW && clientOpGroup(cm.data, SERVER_BATCH_SIZE) != seq - 1)
+        return;
     mNormalWork.emplace(seq, NormalWork{cm.data});
     normalProp();
 }
@@ -254,6 +264,18 @@ OverlayManagerImpl::normalProp()
     auto existing = mNormalSlots.find(seq);
     if (existing != mNormalSlots.end() && existing->second.proposed)
         return;
+    if (FORGET_IT_MODE && CLIENT_OP_WINDOW)
+    {
+        auto work = mNormalWork.find(seq);
+        if (!mNormalLeader || work == mNormalWork.end())
+            return;
+        // The next instance can use prepositioned input only after this
+        // replica has executed its predecessor (seq == mNormalExecuted + 1).
+        forwardForgetITClientWork(seq);
+        startForgetIT(seq, work->second.data);
+        normalAdvance(seq);
+        return;
+    }
     if (FORGET_IT_MODE && !mApp.getConfig().SEND_CUSTOM_MESSAGE)
     {
         auto work = mNormalWork.find(seq);
@@ -444,6 +466,15 @@ OverlayManagerImpl::normalAdvance(uint64_t seq)
             applied = batch->size();
         }
         ++mNormalExecuted;
+        if (FORGET_IT_MODE && CLIENT_OP_WINDOW)
+        {
+            if ((mNormalExecuted + 1) % 17 == 0 &&
+                normalLeader(mNormalExecuted + 1) == mApp.getConfig().NODE_SEED.getPublicKey())
+                mForgetEligibleAt = std::chrono::steady_clock::now();
+            auto acks = clientOpWindow().finish(mNormalExecuted - 1);
+            if (!acks.empty())
+                g_blockClientAcks[{mNormalExecuted, ready.digest}] = std::move(acks);
+        }
         CLOG_INFO(Overlay, "[{} COMMITTED] seq={} digest={} txns={}",
                   normalPathName(), mNormalExecuted, hexAbbrev(ready.digest),
                   applied);
