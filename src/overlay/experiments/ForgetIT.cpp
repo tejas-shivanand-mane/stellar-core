@@ -8,6 +8,7 @@
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
 #include "overlay/experiments/ClientOpWindow.h"
+#include "overlay/experiments/BlockProfile.h"
 #include "util/Logging.h"
 #include "xdrpp/marshal.h"
 
@@ -186,6 +187,19 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
     std::shared_ptr<std::string const> advertised;
     bool vote = isDataVote(msg);
     bool bind = advertisesValue(msg);
+    if (LOCAL_BLOCK_PROFILE && msg.view == 1 && msg.value.tag == Forget::Value::Data)
+    {
+        bool proposal = msg.kind == Forget::Prepare;
+        bool quorum = msg.kind == Forget::Vote2 && mApp.getConfig().SEND_CUSTOM_MESSAGE;
+        if (proposal || quorum)
+        {
+            auto id = sha256(msg.value.data);
+            if (blockProfile::sampled(id))
+                blockProfile::record(proposal ? "propose" : "quorum", id, seq,
+                                     blockProfile::Clock::now(), 0, "-",
+                                     proposal ? int(seq > mNormalExecuted + 1) : -1);
+        }
+    }
     bool sameGuard = msg.guard.tag == Forget::Value::Data && msg.guard == msg.value;
     if (CLIENT_OP_WINDOW && seq % 17 == 0 && msg.view == 1)
     {
@@ -336,6 +350,13 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
     catch (std::exception const&)
     {
         return;
+    }
+    if (LOCAL_BLOCK_PROFILE && msg.kind == Forget::Prepare && msg.view == 1 &&
+        msg.value.tag == Forget::Value::Data && mApp.getConfig().SEND_CUSTOM_MESSAGE)
+    {
+        auto id = sha256(msg.value.data);
+        if (blockProfile::sampled(id))
+            blockProfile::record("proposal_seen", id, seq);
     }
     mForgetProgress->report(sender, cm.vp);
     if (!mNormalLeader)

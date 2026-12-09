@@ -14,6 +14,7 @@
 #include "overlay/ShabdizVoteWire.h"
 #include "overlay/experiments/ExperimentState.h"
 #include "overlay/experiments/ClientOpWindow.h"
+#include "overlay/experiments/BlockProfile.h"
 #include "scp/LocalNode.h"
 #include "util/Logging.h"
 #include "xdrpp/marshal.h"
@@ -202,6 +203,7 @@ struct ShabdizRuntime
     std::map<Hash, std::vector<ClientAck>> localAcks;
     std::map<Hash, std::set<NodeID>> forwardedTo;
     Hash applied{};
+    int64_t profilePreviousExecutionUs = 0;
     bool started = false, timerArmed = false, forced = false, pumping = false;
     uint64_t generation = 0, forwardedView = 0, forwardedEpoch = 0;
     std::optional<Hash> forwardedFastParent, lastVotedParent;
@@ -336,6 +338,8 @@ OverlayManagerImpl::initializePaperShabdiz()
     });
     if (r->members.size() < 4 || r->members.size() > 256)
         throw std::invalid_argument("Shabdiz requires 4..256 fixed members");
+    if (LOCAL_BLOCK_PROFILE)
+        CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] id={}", cfg.toStrKey(r->self, true));
     if (SHABDIZ_TRACE_AFTER_SEC)
         r->trace = std::make_unique<ShabdizTrace>();
     auto raw = r.get();
@@ -433,6 +437,8 @@ OverlayManagerImpl::pumpPaperShabdiz()
                     throw std::runtime_error("Invalid committed Shabdiz batch");
                 applyExperimentBatch(*batch, g_kvStore);
                 appliedTxns = batch->size();
+                if (LOCAL_BLOCK_PROFILE && appliedTxns && mApp.getConfig().SEND_CUSTOM_MESSAGE)
+                    blockProfile::executed(id, b.view, r.profilePreviousExecutionUs);
                 r.archive.put("e-" + binToHex(id), {});
                 if (CLIENT_OP_WINDOW)
                 {
@@ -532,6 +538,24 @@ OverlayManagerImpl::pumpPaperShabdiz()
             CLOG_INFO(Overlay, "[SHABDIZ OP PROPOSAL] view={} block={} unix_us={} eligible_wait_us={}",
                       out.message.view, binToHex(out.message.value.hash), unixMicros(), wait.count());
         }
+        if (LOCAL_BLOCK_PROFILE)
+        {
+            bool proposal = out.message.kind == PaperShabdiz::Kind::FastProposal;
+            bool quorum = out.message.kind == PaperShabdiz::Kind::Commit &&
+                          mApp.getConfig().SEND_CUSTOM_MESSAGE;
+            if (proposal || quorum)
+            {
+                auto block = r.cache.find(out.message.value.hash);
+                if (block != r.cache.end())
+                {
+                    auto id = sha256(block->second.data);
+                    if (blockProfile::sampled(id))
+                        blockProfile::record(proposal ? "propose" : "quorum", id, out.message.view,
+                                             blockProfile::Clock::now(), 0, "-",
+                                             proposal ? int(out.message.view > r.engine->committed().view + 1) : -1);
+                }
+            }
+        }
         bool vote = shabdiz_wire::isVote(out.message.kind);
         std::shared_ptr<StellarMessage> full, compact;
         // Share each encoding across its recipients. Authentication still
@@ -597,6 +621,9 @@ OverlayManagerImpl::pumpPaperShabdiz()
             auto msg = wireMessage(p);
             if (r.trace)
                 r.trace->record(*r.engine, "enqueue", WORK_BATCH, 0, id, peer->first);
+            if (blockProfile::sampled(id))
+                blockProfile::record("send", id, 0, Clock::now(), 0,
+                                     mApp.getConfig().toStrKey(peer->first, true));
             peer->second->sendMessage(std::move(msg));
             ++r.workSends;
             r.workAheadSends += ahead;
@@ -717,7 +744,7 @@ OverlayManagerImpl::tickPaperShabdiz()
         std::vector<ClientAck> acks;
         Clock::time_point filledAt;
         while (CLIENT_OP_WINDOW ? clientOpWindow().take(batch) :
-               tryBuildServerBatch(batch, acks, r.trace ? &filledAt : nullptr))
+               tryBuildServerBatch(batch, acks, (r.trace || LOCAL_BLOCK_PROFILE) ? &filledAt : nullptr))
         {
             auto data = batch.serialize();
             auto id = sha256(data);
@@ -725,6 +752,8 @@ OverlayManagerImpl::tickPaperShabdiz()
                 throw std::runtime_error("Invalid local Shabdiz batch");
             if (r.trace)
                 r.trace->record(*r.engine, "batch_built", WORK_BATCH, 0, id, r.self, {}, {}, filledAt);
+            if (!CLIENT_OP_WINDOW && blockProfile::sampled(id))
+                blockProfile::record("ready", id, 0, filledAt);
             bool added = r.addWork(id, data);
             if (!added && CLIENT_OP_WINDOW)
                 continue;
@@ -858,7 +887,9 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
             !p.selected.empty() || sha256(p.data) != p.blockHash ||
             !r.batch(p.data, p.blockHash))
             return;
-        r.addWork(p.blockHash, p.data);
+        bool added = r.addWork(p.blockHash, p.data);
+        if (added && blockProfile::sampled(p.blockHash))
+            blockProfile::record("admit", p.blockHash);
         r.engine->workAvailable();
     }
     else
@@ -876,6 +907,13 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
             (m.kind != PaperShabdiz::Kind::SlowProposal &&
              m.kind != PaperShabdiz::Kind::LeaderPool && !m.selected.empty()))
             return;
+        if (LOCAL_BLOCK_PROFILE && m.kind == PaperShabdiz::Kind::FastProposal &&
+            mApp.getConfig().SEND_CUSTOM_MESSAGE)
+        {
+            auto id = sha256(m.block->data);
+            if (blockProfile::sampled(id))
+                blockProfile::record("proposal_seen", id, m.view);
+        }
         r.engine->receive(sender, m);
     }
     if (r.trace)

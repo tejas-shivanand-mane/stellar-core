@@ -8,6 +8,7 @@
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
 #include "overlay/experiments/ClientOpWindow.h"
+#include "overlay/experiments/BlockProfile.h"
 #include "scp/LocalNode.h"
 #include "util/GlobalChecks.h"
 #include "util/Logging.h"
@@ -41,6 +42,8 @@ OverlayManagerImpl::initializeNormalPath()
         mNormalQuorum = mNormalMembers.size() - (mNormalMembers.size() - 1) / 3;
         if (FORGET_IT_MODE)
         {
+            if (LOCAL_BLOCK_PROFILE)
+                CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] id={}", cfg.toStrKey(cfg.NODE_SEED.getPublicKey(), true));
             if (CLIENT_OP_WINDOW)
             {
                 if (currentWorkload != WORKLOAD_W)
@@ -206,6 +209,9 @@ OverlayManagerImpl::normalSendWork(NodeID const& recipient, uint64_t seq,
     cm.view = seq;
     cm.data = data;
     cm.blockHash = digest;
+    if (FORGET_IT_MODE && !data.empty() && blockProfile::sampled(digest))
+        blockProfile::record("send", digest, seq, blockProfile::Clock::now(), 0,
+                             mApp.getConfig().toStrKey(recipient, true));
     peer->second->sendMessage(msg);
     return true;
 }
@@ -252,6 +258,8 @@ OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
     if (CLIENT_OP_WINDOW && clientOpGroup(cm.data, SERVER_BATCH_SIZE) != seq - 1)
         return;
     mNormalWork.emplace(seq, NormalWork{cm.data});
+    if (FORGET_IT_MODE && blockProfile::sampled(cm.blockHash))
+        blockProfile::record("admit", cm.blockHash, seq);
     normalProp();
 }
 
@@ -293,10 +301,14 @@ OverlayManagerImpl::normalProp()
             return;
         TransactionBatch batch;
         std::vector<ClientAck> acks;
-        if (!g_clientListenerActive || !tryBuildServerBatch(batch, acks))
+        blockProfile::Clock::time_point filledAt;
+        if (!g_clientListenerActive ||
+            !tryBuildServerBatch(batch, acks, LOCAL_BLOCK_PROFILE ? &filledAt : nullptr))
             return;
         data = batch.serialize();
         auto digest = sha256(data);
+        if (FORGET_IT_MODE && blockProfile::sampled(digest))
+            blockProfile::record("ready", digest, seq, filledAt);
         g_blockClientAcks[BlockKey{seq, digest}] = std::move(acks);
         if (ITHS_MODE)
         {
@@ -466,6 +478,8 @@ OverlayManagerImpl::normalAdvance(uint64_t seq)
             applied = batch->size();
         }
         ++mNormalExecuted;
+        if (LOCAL_BLOCK_PROFILE && FORGET_IT_MODE && mApp.getConfig().SEND_CUSTOM_MESSAGE)
+            blockProfile::executed(ready.digest, mNormalExecuted, mForgetProfilePreviousExecutionUs);
         if (FORGET_IT_MODE && CLIENT_OP_WINDOW)
         {
             if ((mNormalExecuted + 1) % 17 == 0 &&

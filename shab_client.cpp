@@ -722,6 +722,13 @@ int main(int argc, char* argv[])
            SEND_INTERVAL_US);
 
     shared.startTime = std::chrono::steady_clock::now();
+    if (stellar::experiment::LOCAL_BLOCK_PROFILE)
+    {
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            shared.startTime.time_since_epoch()).count();
+        printf("[BLOCK PROFILE CLIENT] start_us=%lld\n", static_cast<long long>(us));
+        fflush(stdout);
+    }
     if (delivery != "off")
     {
         auto wall = std::chrono::system_clock::now().time_since_epoch();

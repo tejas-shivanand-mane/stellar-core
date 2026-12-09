@@ -204,7 +204,7 @@ OverlayManagerImpl::startClientListener(int port)
                         std::lock_guard<std::mutex> lock(g_clientRequestMutex);
                         g_clientRequestQueue.push(std::move(pending));
                         queueSize = g_clientRequestQueue.size();
-                        if (SHABDIZ_TRACE_AFTER_SEC && queueSize % SERVER_BATCH_SIZE == 0)
+                        if ((SHABDIZ_TRACE_AFTER_SEC || LOCAL_BLOCK_PROFILE) && queueSize % SERVER_BATCH_SIZE == 0)
                             g_batchFilledAt.push(std::chrono::steady_clock::now());
                     }
 
@@ -283,7 +283,7 @@ tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& clientAcks,
         return false;
     }
 
-    if (SHABDIZ_TRACE_AFTER_SEC)
+    if (SHABDIZ_TRACE_AFTER_SEC || LOCAL_BLOCK_PROFILE)
     {
         if (filledAt)
             *filledAt = g_batchFilledAt.front();
