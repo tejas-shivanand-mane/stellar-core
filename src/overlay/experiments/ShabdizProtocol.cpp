@@ -221,8 +221,6 @@ struct ShabdizRuntime
         auto result = parseShabdizBatch(data, SERVER_BATCH_SIZE);
         if (!result)
             return nullptr;
-        if (!clientOpGroup(data, SERVER_BATCH_SIZE))
-            return nullptr;
         it = parsed.emplace(id, std::move(*result)).first;
         parsedOrder.push_back(id);
         while (parsed.size() > BLOCK_CACHE_SIZE)

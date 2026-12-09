@@ -30,10 +30,9 @@ parseExperimentBatch(std::string_view data, size_t batchSize, BatchRules rules)
     if (data.empty() || !batchSize ||
         (rules != BatchRules::NormalPath && data.size() > 90000))
         return {};
-    auto number = [](std::string_view s) {
+    auto parseNumber = [](std::string_view s, uint64_t& value) {
         if (s.empty() || (s.size() > 1 && s.front() == '0'))
             return false;
-        uint64_t value;
         auto result = std::from_chars(s.data(), s.data() + s.size(), value);
         return result.ec == std::errc{} && result.ptr == s.data() + s.size();
     };
@@ -52,24 +51,37 @@ parseExperimentBatch(std::string_view data, size_t batchSize, BatchRules rules)
     };
     ExperimentBatch result;
     result.reserve(batchSize);
+    uint64_t firstId = 0;
     while (!data.empty())
     {
         auto separator = data.find('|');
         auto txn = data.substr(0, separator);
         size_t a = txn.find(':'), b = txn.find(':', a == txn.npos ? 0 : a + 1);
         size_t c = txn.find(':', b == txn.npos ? 0 : b + 1);
+        uint64_t id, timestamp;
         if (a == txn.npos || b == txn.npos || c == txn.npos ||
-            txn.find(':', c + 1) != txn.npos || !number(txn.substr(0, a)) ||
-            !number(txn.substr(b + 1, c - b - 1)))
+            txn.find(':', c + 1) != txn.npos ||
+            !parseNumber(txn.substr(0, a), id) ||
+            !parseNumber(txn.substr(b + 1, c - b - 1), timestamp))
             return {};
         auto payload = txn.substr(a + 1, b - a - 1);
         auto op = token(payload), key = token(payload);
         bool write = op == "UPDATE" || op == "RMW";
         auto value = write ? token(payload) : std::string_view{};
-        if (rules == BatchRules::Shabdiz &&
-            ((!write && op != "READ") || key.empty() ||
-             (write && value.empty()) || !token(payload).empty()))
-            return {};
+        if (rules == BatchRules::Shabdiz)
+        {
+            if (result.empty())
+            {
+                if (id % batchSize != 0)
+                    return {};
+                firstId = id;
+            }
+            else if (id < firstId || id - firstId != result.size())
+                return {};
+            if ((!write && op != "READ") || key.empty() ||
+                (write && value.empty()) || !token(payload).empty())
+                return {};
+        }
         // PBFT historically ignores incomplete writes. Normal-path replicas
         // write an empty value. Both accept opaque, canonically framed payloads.
         if (rules == BatchRules::PBFT && value.empty())

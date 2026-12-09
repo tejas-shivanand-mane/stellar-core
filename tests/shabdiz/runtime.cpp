@@ -19,13 +19,17 @@ legacyValidate(std::string const& data, size_t count)
 {
     try
     {
-        if (data.empty() || data.size() > 90000)
+        if (!count || data.empty() || data.size() > 90000)
             return false;
         auto batch = TransactionBatch::deserialize(data);
         if (batch.transactions.size() != count || batch.serialize() != data)
             return false;
-        for (auto const& txn : batch.transactions)
+        auto group = batch.transactions.front().txnId / count;
+        for (size_t i = 0; i < count; ++i)
         {
+            auto const& txn = batch.transactions[i];
+            if (txn.txnId / count != group || txn.txnId % count != i)
+                return false;
             std::istringstream in(txn.payload);
             std::string op, key, value, extra;
             if (!(in >> op >> key))
@@ -74,6 +78,20 @@ parser()
           "1:READ k:0:c:extra", "1:DELETE k:0:c", "1:UPDATE k:0:c",
           "1:READ k v:0:c", "1:READ:0:c", "||"})
         assert(bool(parseShabdizBatch(s, 1)) == legacyValidate(s, 1));
+    assert(parseShabdizBatch("2:READ k:0:c|3:READ k:0:c", 2));
+    assert(parseShabdizBatch("18446744073709551614:READ k:0:c|"
+                             "18446744073709551615:READ k:0:c", 2));
+    for (auto const& ids : {"1:READ k:0:c|2:READ k:0:c",  // misaligned
+                            "2:READ k:0:c|2:READ k:0:c",  // duplicate
+                            "2:READ k:0:c|4:READ k:0:c",  // skipped
+                            "2:READ k:0:c|1:READ k:0:c"}) // decreasing
+    {
+        assert(!parseShabdizBatch(ids, 2));
+        for (auto rules : {BatchRules::NormalPath, BatchRules::PBFT})
+            assert(parseExperimentBatch(ids, 2, rules));
+    }
+    assert(!parseShabdizBatch("18446744073709551615:READ k:0:c|"
+                              "0:READ k:0:c|1:READ k:0:c", 3));
     std::mt19937 rng(42);
     // Differential mutations cover malformed framing, numeric fields and ops.
     for (int i = 0; i < 10000; ++i)
