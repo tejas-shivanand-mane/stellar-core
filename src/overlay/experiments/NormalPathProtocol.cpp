@@ -142,21 +142,23 @@ OverlayManagerImpl::normalDigest(uint64_t seq, Hash const& parent,
 }
 
 void
-OverlayManagerImpl::stageNormalClientWork()
+OverlayManagerImpl::stageNormalClientWork(std::optional<uint64_t> wantedGroup)
 {
     TransactionBatch batch;
     blockProfile::Clock::time_point filledAt;
     while (clientOpWindow().take(batch, &filledAt))
     {
         auto group = batch.transactions.front().txnId / SERVER_BATCH_SIZE;
-        auto data = batch.serialize();
+        auto [item, added] = mNormalWork.try_emplace(group, batch.serialize());
         if (FORGET_IT_MODE && LOCAL_BLOCK_PROFILE)
         {
-            auto id = sha256(data);
+            auto stagedAt = added ? blockProfile::Clock::now() : blockProfile::Clock::time_point{};
+            auto id = sha256(item->second);
             if (blockProfile::sampled(id))
-                blockProfile::record("ready", id, group + 1, filledAt);
+                blockProfile::batchReady(id, group + 1, filledAt, stagedAt, wantedGroup.has_value());
         }
-        mNormalWork.emplace(group, std::move(data));
+        if (wantedGroup == group)
+            break;
     }
 }
 
@@ -187,6 +189,12 @@ OverlayManagerImpl::normalProp()
     if (FORGET_IT_MODE || ITHS_MODE)
     {
         auto work = mNormalWork.find(seq - 1);
+        if (FORGET_IT_MODE && mNormalLeader && work == mNormalWork.end() &&
+            g_clientListenerActive && normalLeader(seq) == mApp.getConfig().NODE_SEED.getPublicKey())
+        {
+            stageNormalClientWork(seq - 1);
+            work = mNormalWork.find(seq - 1);
+        }
         if (!mNormalLeader || work == mNormalWork.end())
             return;
         if (FORGET_IT_MODE)
@@ -366,7 +374,7 @@ OverlayManagerImpl::normalAdvance(uint64_t seq)
         ++mNormalExecuted;
         if (LOCAL_BLOCK_PROFILE && FORGET_IT_MODE && mApp.getConfig().SEND_CUSTOM_MESSAGE)
             blockProfile::executed(ready.digest, mNormalExecuted, mForgetProfilePreviousExecutionUs);
-        if (FORGET_IT_MODE && (mNormalExecuted + 1) % 17 == 0 &&
+        if (FORGET_IT_MODE && (LOCAL_BLOCK_PROFILE || (mNormalExecuted + 1) % 17 == 0) &&
             normalLeader(mNormalExecuted + 1) == mApp.getConfig().NODE_SEED.getPublicKey())
             mForgetEligibleAt = std::chrono::steady_clock::now();
         if (!ready.data.empty())

@@ -258,16 +258,24 @@ struct ShabdizRuntime
         return archive.contains("e-" + binToHex(h));
     }
     bool
-    addWork(Hash const& id, std::string const& data)
+    stageClientBatch(bool onDemand)
     {
-        if (executed(id))
+        TransactionBatch input;
+        Clock::time_point filledAt;
+        if (!clientOpWindow().take(input, &filledAt))
             return false;
-        if (work.emplace(id, data).second)
-        {
+        auto data = input.serialize();
+        auto id = sha256(data);
+        if (!batch(data, id))
+            throw std::runtime_error("Invalid local Shabdiz batch");
+        bool added = !executed(id) && work.try_emplace(id, std::move(data)).second;
+        if (added)
             workOrder.push_back(id);
-            return true;
-        }
-        return false;
+        if (blockProfile::sampled(id))
+            blockProfile::batchReady(id, 0, filledAt, added ? Clock::now() : Clock::time_point{}, onDemand);
+        if (trace)
+            trace->record(*engine, "batch_built", TRACE_CLIENT_BATCH, 0, id, self, {}, {}, filledAt);
+        return true;
     }
     decltype(work)::const_iterator
     nextWork(Hash parent) const
@@ -296,13 +304,18 @@ struct ShabdizRuntime
     std::optional<std::string>
     nextData(Hash const& parent)
     {
-        if (engine->view() % 17 == 0 &&
+        if ((LOCAL_BLOCK_PROFILE || engine->view() % 17 == 0) &&
             timingView != engine->view() && engine->fastProposalParent() == parent)
         {
             timingView = engine->view();
             eligibleAt = Clock::now();
         }
         auto it = nextWork(parent);
+        // A vote can make this leader eligible before the main-thread client
+        // callback has staged the next group. Take complete local groups only,
+        // stopping as soon as one is usable on the selected parent.
+        while (it == work.end() && g_clientListenerActive && stageClientBatch(true))
+            it = nextWork(parent);
         if (it == work.end())
             return {};
         if (trace)
@@ -499,7 +512,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
                       std::chrono::duration_cast<std::chrono::microseconds>(now).count());
         }
         if (out.message.kind == PaperShabdiz::Kind::FastProposal &&
-            r.timingView == out.message.view)
+            out.message.view % 17 == 0 && r.timingView == out.message.view)
         {
             auto wait = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - r.eligibleAt);
             CLOG_INFO(Overlay, "[SHABDIZ OP PROPOSAL] view={} block={} unix_us={} eligible_wait_us={}",
@@ -562,8 +575,9 @@ OverlayManagerImpl::pumpPaperShabdiz()
             peer->sendMessage(useCompact ? compact : full, true, std::move(profile));
         }
         if (profileBatch)
-            blockProfile::record("propose", *profileBatch, out.message.view, proposalAt, 0, "-",
-                                 int(out.message.view > r.engine->committed().view + 1));
+            blockProfile::proposed(*profileBatch, out.message.view, proposalAt,
+                                   out.message.view > r.engine->committed().view + 1,
+                                   r.timingView == out.message.view ? r.eligibleAt : Clock::time_point{});
     }
     if (r.timedFirstView && r.engine->committed().view >= r.timedFirstView + MAX_COLLECT_ATTEMPTS)
     {
@@ -635,22 +649,9 @@ OverlayManagerImpl::tickPaperShabdiz()
                   "Shabdiz started; fixed quorum connected, fast_path_only={}",
                   SHABDIZ_FAST_PATH_ONLY);
     }
-    if (g_clientListenerActive)
+    while (g_clientListenerActive && r.stageClientBatch(false))
     {
-        TransactionBatch batch;
-        Clock::time_point filledAt;
-        while (clientOpWindow().take(batch, &filledAt))
-        {
-            auto data = batch.serialize();
-            auto id = sha256(data);
-            if (!r.batch(data, id))
-                throw std::runtime_error("Invalid local Shabdiz batch");
-            if (r.trace)
-                r.trace->record(*r.engine, "batch_built", TRACE_CLIENT_BATCH, 0, id, r.self, {}, {}, filledAt);
-            if (blockProfile::sampled(id))
-                blockProfile::record("ready", id, 0, filledAt);
-            r.addWork(id, data);
-        }
+        // Pre-stage available groups even before this replica becomes leader.
     }
     if (!COLLECTION_START_VIEW && !SHABDIZ_FAST_PATH_ONLY && !r.forced &&
         Clock::now() - nodeStartedAt >= std::chrono::seconds(FORCE_COLLECT_AFTER_SEC))

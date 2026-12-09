@@ -149,6 +149,7 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
     std::shared_ptr<std::string const> advertised;
     std::optional<Hash> profileBatch;
     auto proposalAt = blockProfile::Clock::time_point{};
+    auto eligibleAt = blockProfile::Clock::time_point{};
     bool vote = isDataVote(msg);
     bool bind = advertisesValue(msg);
     if (LOCAL_BLOCK_PROFILE && msg.view == 1 && msg.value.tag == Forget::Value::Data)
@@ -164,6 +165,8 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
                 {
                     profileBatch = id;
                     proposalAt = blockProfile::Clock::now();
+                    if (seq == mNormalExecuted + 1)
+                        eligibleAt = mForgetEligibleAt;
                 }
                 else
                     blockProfile::record("quorum", id, seq);
@@ -222,8 +225,8 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
         }
     }
     if (profileBatch)
-        blockProfile::record("propose", *profileBatch, seq, proposalAt, 0, "-",
-                             int(seq > mNormalExecuted + 1));
+        blockProfile::proposed(*profileBatch, seq, proposalAt,
+                               seq > mNormalExecuted + 1, eligibleAt);
     mForgetLastAdvertised = mNormalExecuted;
 }
 

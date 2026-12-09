@@ -131,7 +131,7 @@ class OverlayManagerImpl : public OverlayManager
     bool advanceTetraBFT(uint64_t seq);
     bool advanceForgetIT(uint64_t seq);
     void tickForgetIT();
-    void stageNormalClientWork();
+    void stageNormalClientWork(std::optional<uint64_t> wantedGroup = {});
     int64_t mForgetProfilePreviousExecutionUs = 0;
     std::chrono::steady_clock::time_point mForgetEligibleAt{};
     uint64_t mForgetTimedVote = 0;

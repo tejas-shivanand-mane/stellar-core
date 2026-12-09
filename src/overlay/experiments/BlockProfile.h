@@ -24,7 +24,7 @@ startNodeProfile(bool ingress, std::string const& node)
     bool callbacks = ingress && PROFILE_INGRESS_CALLBACKS;
     if (callbacks)
         ingressProfile::enable();
-    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=3 callbacks={} id={}", callbacks, node);
+    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=4 callbacks={} id={}", callbacks, node);
 }
 
 inline bool
@@ -95,6 +95,24 @@ proposalSeen(Hash const& batch, uint64_t view, std::string const& sender,
         timeline << (ingressProfile::history ? "unavailable" : "off");
     CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_seen batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 overlay_us={} handler_us={} callbacks={}",
               binToHex(batch), view, micros(seen), sender, micros(ready), micros(handler), timeline.str());
+}
+
+inline void
+batchReady(Hash const& batch, uint64_t view, Clock::time_point filled,
+           Clock::time_point staged, bool onDemand)
+{
+    ingressProfile::WorkScope work("profile_output");
+    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=ready batch={} view={} us={} prev_us=0 peer=- parent_pending=-1 staged_us={} on_demand={}",
+              binToHex(batch), view, micros(filled), micros(staged), int(onDemand));
+}
+
+inline void
+proposed(Hash const& batch, uint64_t view, Clock::time_point proposal,
+         bool parentPending, Clock::time_point eligible)
+{
+    ingressProfile::WorkScope work("profile_output");
+    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=propose batch={} view={} us={} prev_us=0 peer=- parent_pending={} eligible_us={}",
+              binToHex(batch), view, micros(proposal), int(parentPending), micros(eligible));
 }
 
 // Update the preceding execution time for every block, including unsampled ones.
