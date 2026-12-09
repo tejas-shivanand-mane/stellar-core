@@ -24,7 +24,7 @@ startNodeProfile(bool ingress, std::string const& node)
     bool callbacks = ingress && PROFILE_INGRESS_CALLBACKS;
     if (callbacks)
         ingressProfile::enable();
-    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=4 callbacks={} id={}", callbacks, node);
+    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=5 callbacks={} id={}", callbacks, node);
 }
 
 inline bool

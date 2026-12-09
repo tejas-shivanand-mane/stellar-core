@@ -5,6 +5,7 @@
 // of this distribution or at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "overlay/Peer.h"
+#include "overlay/experiments/ProposalWriteQueue.h"
 #include "util/Timer.h"
 #include <deque>
 
@@ -81,6 +82,7 @@ class TCPPeer : public Peer
     };
 
     ThreadRestrictedVars mThreadVars;
+    experiment::blockProfile::ProposalWriteQueue mProposalWriteQueue;
 
     // Drop can be initiated from any thread only once, keep track of that with
     // an atomic

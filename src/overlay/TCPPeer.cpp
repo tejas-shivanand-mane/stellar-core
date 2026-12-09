@@ -235,21 +235,16 @@ TCPPeer::sendMessage(xdr::msg_ptr&& xdrBytes,
     msg.mEnqueuedTime = mAppConnector.now();
     msg.mMessage = std::move(xdrBytes);
     msg.mMsgPtr = msgPtr;
-    mThreadVars.getWriteQueue().emplace_back(std::move(msg));
-    using namespace experiment::blockProfile;
-    auto queued = profile ? Clock::now() : Clock::time_point{};
+    auto& queue = mThreadVars.getWriteQueue();
+    queue.emplace_back(std::move(msg));
+    if (experiment::LOCAL_BLOCK_PROFILE)
+        mProposalWriteQueue.enqueue(queue.size() - 1,
+                                    queue.back().mMessage->raw_size(), profile);
 
     if (!mThreadVars.isWriting())
     {
         mThreadVars.setWriting(true);
         messageSender();
-    }
-    if (profile)
-    {
-        CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_queued batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 handoff_us={}",
-                  binToHex(profile->batch), profile->view, micros(queued),
-                  mAppConnector.getConfig().toStrKey(profile->recipient, true),
-                  micros(profile->handoff));
     }
 }
 
@@ -351,10 +346,15 @@ TCPPeer::messageSender()
     mOverlayMetrics.mAsyncWrite.Mark();
     mPeerMetrics.mAsyncWrite++;
     auto self = static_pointer_cast<TCPPeer>(shared_from_this());
+    using namespace experiment::blockProfile;
+    auto const writeCount = mThreadVars.getWriteBuffers().size();
+    auto const submitted =
+        experiment::LOCAL_BLOCK_PROFILE && mProposalWriteQueue.hasSample(writeCount)
+            ? Clock::now() : Clock::time_point{};
     asio::async_write(
         *(mSocket.get()), mThreadVars.getWriteBuffers(),
-        [self, expected_length](asio::error_code const& ec,
-                                std::size_t length) {
+        [self, expected_length, writeCount](asio::error_code const& ec,
+                                            std::size_t length) {
             releaseAssert(!threadIsMain() || !self->useBackgroundThread());
             experiment::ingressProfile::ActionScope callback("tcp_write_complete");
             if (expected_length != length)
@@ -363,8 +363,7 @@ TCPPeer::messageSender()
                            Peer::DropDirection::WE_DROPPED_REMOTE);
                 return;
             }
-            self->writeHandler(ec, length,
-                               self->mThreadVars.getWriteBuffers().size());
+            self->writeHandler(ec, length, writeCount);
 
             // Walk through a _prefix_ of the write queue
             // _corresponding_ to the write buffers we just sent.
@@ -393,6 +392,8 @@ TCPPeer::messageSender()
             // just forgot about the buffers for.
             self->mThreadVars.getWriteQueue().erase(
                 self->mThreadVars.getWriteQueue().begin(), i);
+            if (experiment::LOCAL_BLOCK_PROFILE)
+                self->mProposalWriteQueue.complete(writeCount, length);
 
             // cleanup outbound queues
             self->mFlowControl->processSentMessages(sentMessages);
@@ -403,6 +404,19 @@ TCPPeer::messageSender()
                 self->messageSender();
             }
         });
+    // Report after initiating the write, retaining one log line per sample.
+    if (submitted != Clock::time_point{})
+    {
+        mProposalWriteQueue.submitted(writeCount, [&](ProposalSend const& p,
+                                                      Clock::time_point queued, size_t ahead,
+                                                      uint64_t bytesAhead, uint64_t writeAhead,
+                                                      uint64_t writeBytesAhead) {
+            CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_queued batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 handoff_us={} submitted_us={} queue_ahead_messages={} queue_ahead_bytes={} write_ahead_messages={} write_ahead_bytes={}",
+                      binToHex(p.batch), p.view, micros(queued),
+                      mAppConnector.getConfig().toStrKey(p.recipient, true), micros(p.handoff),
+                      micros(submitted), ahead, bytesAhead, writeAhead, writeBytesAhead);
+        });
+    }
 }
 
 void
