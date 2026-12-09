@@ -185,6 +185,8 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
 {
     std::array<std::shared_ptr<StellarMessage>, 4> packets{};
     std::shared_ptr<std::string const> advertised;
+    std::optional<Hash> profileBatch;
+    auto proposalAt = blockProfile::Clock::time_point{};
     bool vote = isDataVote(msg);
     bool bind = advertisesValue(msg);
     if (LOCAL_BLOCK_PROFILE && msg.view == 1 && msg.value.tag == Forget::Value::Data)
@@ -195,9 +197,15 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
         {
             auto id = sha256(msg.value.data);
             if (blockProfile::sampled(id))
-                blockProfile::record(proposal ? "propose" : "quorum", id, seq,
-                                     blockProfile::Clock::now(), 0, "-",
-                                     proposal ? int(seq > mNormalExecuted + 1) : -1);
+            {
+                if (proposal)
+                {
+                    profileBatch = id;
+                    proposalAt = blockProfile::Clock::now();
+                }
+                else
+                    blockProfile::record("quorum", id, seq);
+            }
         }
     }
     bool sameGuard = msg.guard.tag == Forget::Value::Data && msg.guard == msg.value;
@@ -240,7 +248,10 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
         auto& out = packets[static_cast<unsigned>(encoding)];
         if (!out)
             out = forgetPacket(seq, mNormalExecuted, msg, encoding);
-        peer->sendMessage(out);
+        auto profile = profileBatch
+                           ? blockProfile::proposalSend(*profileBatch, seq, id)
+                           : nullptr;
+        peer->sendMessage(out, true, std::move(profile));
         if (bind && seq > link.sent.seq)
         {
             if (!advertised)
@@ -248,6 +259,9 @@ OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
             link.sent = {seq, advertised};
         }
     }
+    if (profileBatch)
+        blockProfile::record("propose", *profileBatch, seq, proposalAt, 0, "-",
+                             int(seq > mNormalExecuted + 1));
     if (CLIENT_OP_WINDOW && msg.view == 1 && msg.kind == Forget::Vote1 &&
         seq == mNormalExecuted + 1)
         forwardForgetITClientWork(seq + 1);
@@ -299,8 +313,11 @@ OverlayManagerImpl::startForgetIT(uint64_t seq, std::string const& data)
 void
 OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
                                           NodeID const& sender,
-                                          ForgetITWire& link)
+                                          ForgetITWire& link,
+                                          blockProfile::Clock::time_point overlayReadyAt)
 {
+    auto handler = LOCAL_BLOCK_PROFILE && mApp.getConfig().SEND_CUSTOM_MESSAGE
+                       ? blockProfile::Clock::now() : blockProfile::Clock::time_point{};
     auto seq = cm.view;
     if (!mNormalMembers.count(sender))
         return;
@@ -354,9 +371,11 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
     if (LOCAL_BLOCK_PROFILE && msg.kind == Forget::Prepare && msg.view == 1 &&
         msg.value.tag == Forget::Value::Data && mApp.getConfig().SEND_CUSTOM_MESSAGE)
     {
+        auto seen = blockProfile::Clock::now();
         auto id = sha256(msg.value.data);
         if (blockProfile::sampled(id))
-            blockProfile::record("proposal_seen", id, seq);
+            blockProfile::proposalSeen(id, seq, mApp.getConfig().toStrKey(sender, true),
+                                       overlayReadyAt, handler, seen);
     }
     mForgetProgress->report(sender, cm.vp);
     if (!mNormalLeader)

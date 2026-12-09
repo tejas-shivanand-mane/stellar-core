@@ -43,7 +43,7 @@ OverlayManagerImpl::initializeNormalPath()
         if (FORGET_IT_MODE)
         {
             if (LOCAL_BLOCK_PROFILE)
-                CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] id={}", cfg.toStrKey(cfg.NODE_SEED.getPublicKey(), true));
+                CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=2 id={}", cfg.toStrKey(cfg.NODE_SEED.getPublicKey(), true));
             if (CLIENT_OP_WINDOW)
             {
                 if (currentWorkload != WORKLOAD_W)

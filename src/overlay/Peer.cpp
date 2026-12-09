@@ -794,7 +794,8 @@ Peer::msgSummary(StellarMessage const& msg)
 }
 
 void
-Peer::sendMessage(std::shared_ptr<StellarMessage const> msg, bool log)
+Peer::sendMessage(std::shared_ptr<StellarMessage const> msg, bool log,
+                  ProposalProfile profile)
 {
     ZoneScoped;
 
@@ -881,14 +882,14 @@ Peer::sendMessage(std::shared_ptr<StellarMessage const> msg, bool log)
     else
     {
         // Outgoing message is not flow-controlled, send it directly
-        sendAuthenticatedMessage(msg);
+        sendAuthenticatedMessage(msg, std::nullopt, std::move(profile));
     }
 }
 
 void
 Peer::sendAuthenticatedMessage(
     std::shared_ptr<StellarMessage const> msg,
-    std::optional<VirtualClock::time_point> timePlaced)
+    std::optional<VirtualClock::time_point> timePlaced, ProposalProfile profile)
 {
     ZoneScoped;
     {
@@ -904,7 +905,7 @@ Peer::sendAuthenticatedMessage(
         }
     }
 
-    auto cb = [msg, timePlaced](std::shared_ptr<Peer> self) {
+    auto cb = [msg, timePlaced, profile = std::move(profile)](std::shared_ptr<Peer> self) {
         // Construct an authenticated message and place it in the queue
         // _synchronously_ This is important because we assign auth sequence to
         // each message, which must be ordered
@@ -916,7 +917,7 @@ Peer::sendAuthenticatedMessage(
             ZoneNamedN(xdrZone, "XDR serialize", true);
             xdrBytes = xdr::xdr_to_msg(amsg);
         }
-        self->sendMessage(std::move(xdrBytes), msg);
+        self->sendMessage(std::move(xdrBytes), msg, profile);
         if (timePlaced)
         {
             self->mFlowControl->updateMsgMetrics(msg, *timePlaced);
@@ -1016,9 +1017,17 @@ Peer::recvAuthenticatedMessage(AuthenticatedMessage&& msg)
     auto msgTracker = std::make_shared<CapacityTrackedMessage>(
         shared_from_this(), msg.v0().message);
 
-    if (experiment::SHABDIZ_TRACE_AFTER_SEC && msg.v0().message.type() == CUSTOM_MESSAGE &&
-        msg.v0().message.customMessage().msgType == CUSTOM_SHABDIZ_PAPER)
-        msgTracker->shabdizOverlayReadyAt = std::chrono::steady_clock::now();
+    if ((experiment::LOCAL_BLOCK_PROFILE || experiment::SHABDIZ_TRACE_AFTER_SEC) &&
+        msg.v0().message.type() == CUSTOM_MESSAGE)
+    {
+        auto kind = msg.v0().message.customMessage().msgType;
+        bool trace = experiment::SHABDIZ_TRACE_AFTER_SEC && kind == CUSTOM_SHABDIZ_PAPER;
+        bool profile = experiment::LOCAL_BLOCK_PROFILE &&
+                       mAppConnector.getConfig().SEND_CUSTOM_MESSAGE &&
+                       (kind == CUSTOM_SHABDIZ_PAPER || kind == CUSTOM_FORGET_NATIVE);
+        if (trace || profile)
+            msgTracker->overlayReadyAt = std::chrono::steady_clock::now();
+    }
 
     std::string cat;
     Scheduler::ActionType type = Scheduler::ActionType::NORMAL_ACTION;
@@ -1228,7 +1237,7 @@ Peer::recvRawMessage(std::shared_ptr<CapacityTrackedMessage> msgTracker)
     case CUSTOM_MESSAGE:
     {
         mAppConnector.getOverlayManager().recvCustomMessage(
-            stellarMsg, shared_from_this(), msgTracker->shabdizOverlayReadyAt);
+            stellarMsg, shared_from_this(), msgTracker->overlayReadyAt);
         break;
     }
 

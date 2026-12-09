@@ -90,7 +90,8 @@ class TCPPeer : public Peer
 
     bool recvMessage();
     void sendMessage(xdr::msg_ptr&& xdrBytes,
-                     std::shared_ptr<StellarMessage const> msgPtr) override;
+                     std::shared_ptr<StellarMessage const> msgPtr,
+                     ProposalProfile const& profile = {}) override;
 
     void messageSender();
 

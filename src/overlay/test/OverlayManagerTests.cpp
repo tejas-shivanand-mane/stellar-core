@@ -47,12 +47,13 @@ class PeerStub : public Peer
     {
     }
     virtual void
-    sendMessage(xdr::msg_ptr&& xdrBytes, ConstStellarMessagePtr msgPtr) override
+    sendMessage(xdr::msg_ptr&& xdrBytes, ConstStellarMessagePtr msgPtr,
+                ProposalProfile const&) override
     {
     }
     virtual void
     sendMessage(std::shared_ptr<StellarMessage const> msg,
-                bool log = true) override
+                bool log = true, ProposalProfile = {}) override
     {
         mSent += static_cast<int>(OverlayManager::isFloodMessage(*msg));
     }

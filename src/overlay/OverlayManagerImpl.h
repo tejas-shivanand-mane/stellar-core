@@ -137,7 +137,8 @@ class OverlayManagerImpl : public OverlayManager
     std::chrono::steady_clock::time_point mForgetEligibleAt{};
     uint64_t mForgetTimedVote = 0;
     void handleForgetITMessage(CustomMessage const& cm, NodeID const& sender,
-                               ForgetITWire& link);
+                               ForgetITWire& link,
+                               std::chrono::steady_clock::time_point overlayReadyAt);
     void setForgetITIngress(NodeID const& ingress);
     void startForgetIT(uint64_t seq, std::string const& data);
     void sendForgetIT(uint64_t seq,

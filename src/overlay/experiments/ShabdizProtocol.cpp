@@ -339,7 +339,7 @@ OverlayManagerImpl::initializePaperShabdiz()
     if (r->members.size() < 4 || r->members.size() > 256)
         throw std::invalid_argument("Shabdiz requires 4..256 fixed members");
     if (LOCAL_BLOCK_PROFILE)
-        CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] id={}", cfg.toStrKey(r->self, true));
+        CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=2 id={}", cfg.toStrKey(r->self, true));
     if (SHABDIZ_TRACE_AFTER_SEC)
         r->trace = std::make_unique<ShabdizTrace>();
     auto raw = r.get();
@@ -538,6 +538,8 @@ OverlayManagerImpl::pumpPaperShabdiz()
             CLOG_INFO(Overlay, "[SHABDIZ OP PROPOSAL] view={} block={} unix_us={} eligible_wait_us={}",
                       out.message.view, binToHex(out.message.value.hash), unixMicros(), wait.count());
         }
+        std::optional<Hash> profileBatch;
+        Clock::time_point proposalAt{};
         if (LOCAL_BLOCK_PROFILE)
         {
             bool proposal = out.message.kind == PaperShabdiz::Kind::FastProposal;
@@ -550,9 +552,15 @@ OverlayManagerImpl::pumpPaperShabdiz()
                 {
                     auto id = sha256(block->second.data);
                     if (blockProfile::sampled(id))
-                        blockProfile::record(proposal ? "propose" : "quorum", id, out.message.view,
-                                             blockProfile::Clock::now(), 0, "-",
-                                             proposal ? int(out.message.view > r.engine->committed().view + 1) : -1);
+                    {
+                        if (proposal)
+                        {
+                            profileBatch = id;
+                            proposalAt = Clock::now();
+                        }
+                        else
+                            blockProfile::record("quorum", id, out.message.view);
+                    }
                 }
             }
         }
@@ -581,8 +589,14 @@ OverlayManagerImpl::pumpPaperShabdiz()
             if (r.trace)
                 r.trace->record(*r.engine, "enqueue", static_cast<uint32_t>(out.message.kind),
                                 out.message.view, out.message.value.hash, id);
-            peer->sendMessage(useCompact ? compact : full);
+            auto profile = profileBatch
+                               ? blockProfile::proposalSend(*profileBatch, out.message.view, id)
+                               : nullptr;
+            peer->sendMessage(useCompact ? compact : full, true, std::move(profile));
         }
+        if (profileBatch)
+            blockProfile::record("propose", *profileBatch, out.message.view, proposalAt, 0, "-",
+                                 int(out.message.view > r.engine->committed().view + 1));
     }
     if (r.timedFirstView && r.engine->committed().view >= r.timedFirstView + MAX_COLLECT_ATTEMPTS)
     {
@@ -849,9 +863,10 @@ void
 OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
                                       Clock::time_point overlayReadyAt)
 {
+    auto handler = (SHABDIZ_TRACE_AFTER_SEC || (LOCAL_BLOCK_PROFILE && mApp.getConfig().SEND_CUSTOM_MESSAGE))
+                       ? Clock::now() : Clock::time_point{};
     initializePaperShabdiz();
     auto& r = *mPaperShabdiz;
-    auto handler = r.trace ? Clock::now() : Clock::time_point{};
     auto const& sender = peer.getPeerID();
     if (!r.members.count(sender))
         return;
@@ -910,9 +925,11 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
         if (LOCAL_BLOCK_PROFILE && m.kind == PaperShabdiz::Kind::FastProposal &&
             mApp.getConfig().SEND_CUSTOM_MESSAGE)
         {
+            auto seen = Clock::now();
             auto id = sha256(m.block->data);
             if (blockProfile::sampled(id))
-                blockProfile::record("proposal_seen", id, m.view);
+                blockProfile::proposalSeen(id, m.view, mApp.getConfig().toStrKey(sender, true),
+                                           overlayReadyAt, handler, seen);
         }
         r.engine->receive(sender, m);
     }

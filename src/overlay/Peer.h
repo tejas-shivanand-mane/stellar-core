@@ -44,6 +44,10 @@ struct OverlayMetrics;
 class FlowControl;
 class TxAdverts;
 class CapacityTrackedMessage;
+namespace experiment::blockProfile
+{
+struct ProposalSend;
+}
 
 // Peer class represents a connected peer (either inbound or outbound)
 //
@@ -71,6 +75,7 @@ class Peer : public std::enable_shared_from_this<Peer>,
 {
 
   public:
+    using ProposalProfile = std::shared_ptr<experiment::blockProfile::ProposalSend const>;
     static constexpr std::chrono::seconds PEER_SEND_MODE_IDLE_TIMEOUT =
         std::chrono::seconds(60);
     static constexpr std::chrono::nanoseconds PEER_METRICS_DURATION_UNIT =
@@ -338,7 +343,8 @@ class Peer : public std::enable_shared_from_this<Peer>,
     // messages somewhere else. The async write request will point _into_
     // this owned buffer. This is really the best we can do.
     virtual void sendMessage(xdr::msg_ptr&& xdrBytes,
-                             std::shared_ptr<StellarMessage const> msg) = 0;
+                             std::shared_ptr<StellarMessage const> msg,
+                             ProposalProfile const& profile = {}) = 0;
     virtual void scheduleRead() = 0;
     virtual void
     connected()
@@ -354,7 +360,8 @@ class Peer : public std::enable_shared_from_this<Peer>,
 
     void sendAuthenticatedMessage(
         std::shared_ptr<StellarMessage const> msg,
-        std::optional<VirtualClock::time_point> timePlaced = std::nullopt);
+        std::optional<VirtualClock::time_point> timePlaced = std::nullopt,
+        ProposalProfile profile = {});
     void beginMessageProcessing(StellarMessage const& msg);
     void endMessageProcessing(StellarMessage const& msg);
 
@@ -377,7 +384,7 @@ class Peer : public std::enable_shared_from_this<Peer>,
     void sendSendMore(uint32_t numMessages, uint32_t numBytes);
 
     virtual void sendMessage(std::shared_ptr<StellarMessage const> msg,
-                             bool log = true);
+                             bool log = true, ProposalProfile profile = {});
 
     PeerRole
     getRole() const
@@ -542,8 +549,8 @@ class CapacityTrackedMessage : private NonMovableOrCopyable
     std::unordered_map<Hash, TransactionFrameBasePtr> mTxsMap;
 
   public:
-    // Set by the overlay reader before posting a diagnostic Shabdiz message.
-    std::chrono::steady_clock::time_point shabdizOverlayReadyAt{};
+    // Set after authentication/capacity tracking, before main-thread dispatch.
+    std::chrono::steady_clock::time_point overlayReadyAt{};
     CapacityTrackedMessage(std::weak_ptr<Peer> peer, StellarMessage const& msg);
     StellarMessage const& getMessage() const;
     ~CapacityTrackedMessage();

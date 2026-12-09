@@ -12,6 +12,7 @@
 #include "overlay/FlowControl.h"
 #include "overlay/OverlayManager.h"
 #include "overlay/OverlayMetrics.h"
+#include "overlay/experiments/BlockProfile.h"
 #include "util/GlobalChecks.h"
 #include "util/LogSlowExecution.h"
 #include "util/Logging.h"
@@ -224,7 +225,8 @@ TCPPeer::~TCPPeer()
 
 void
 TCPPeer::sendMessage(xdr::msg_ptr&& xdrBytes,
-                     std::shared_ptr<StellarMessage const> msgPtr)
+                     std::shared_ptr<StellarMessage const> msgPtr,
+                     ProposalProfile const& profile)
 {
     releaseAssert(!threadIsMain() || !useBackgroundThread());
 
@@ -233,11 +235,20 @@ TCPPeer::sendMessage(xdr::msg_ptr&& xdrBytes,
     msg.mMessage = std::move(xdrBytes);
     msg.mMsgPtr = msgPtr;
     mThreadVars.getWriteQueue().emplace_back(std::move(msg));
+    using namespace experiment::blockProfile;
+    auto queued = profile ? Clock::now() : Clock::time_point{};
 
     if (!mThreadVars.isWriting())
     {
         mThreadVars.setWriting(true);
         messageSender();
+    }
+    if (profile)
+    {
+        CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_queued batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 handoff_us={}",
+                  binToHex(profile->batch), profile->view, micros(queued),
+                  mAppConnector.getConfig().toStrKey(profile->recipient, true),
+                  micros(profile->handoff));
     }
 }
 

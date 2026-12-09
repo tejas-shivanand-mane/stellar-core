@@ -3,9 +3,13 @@
 #pragma once
 
 #include "crypto/Hex.h"
+#include "crypto/SecretKey.h"
 #include "overlay/experiments/ExperimentConfig.h"
 #include "util/Logging.h"
 #include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <optional>
 #include <string>
 
 namespace stellar::experiment::blockProfile
@@ -32,6 +36,41 @@ record(char const* stage, Hash const& batch, uint64_t view = 0,
 {
     CLOG_INFO(Overlay, "[BLOCK PROFILE] stage={} batch={} view={} us={} prev_us={} peer={} parent_pending={}",
               stage, binToHex(batch), view, micros(at), previousUs, peer, parentPending);
+}
+
+// Local-only metadata follows a sampled outbound TCP send across the overlay
+// thread. The local notebook records only the copy sent to the ingress.
+struct ProposalSend
+{
+    Hash batch;
+    uint64_t view;
+    NodeID recipient;
+    Clock::time_point handoff;
+};
+
+inline std::shared_ptr<ProposalSend const>
+proposalSend(Hash const& batch, uint64_t view, NodeID const& recipient)
+{
+    static auto const ingress = []() -> std::optional<NodeID> {
+        auto key = std::getenv("STELLAR_EXPERIMENT_PROFILE_INGRESS");
+        return key ? std::optional<NodeID>(KeyUtils::fromStrKey<NodeID>(key)) : std::nullopt;
+    }();
+    if (ingress && !(*ingress == recipient))
+        return {};
+    auto send = std::make_shared<ProposalSend>();
+    send->batch = batch;
+    send->view = view;
+    send->recipient = recipient;
+    send->handoff = Clock::now();
+    return send;
+}
+
+inline void
+proposalSeen(Hash const& batch, uint64_t view, std::string const& sender,
+             Clock::time_point ready, Clock::time_point handler, Clock::time_point seen)
+{
+    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_seen batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 overlay_us={} handler_us={}",
+              binToHex(batch), view, micros(seen), sender, micros(ready), micros(handler));
 }
 
 // Update the preceding execution time for every block, including unsampled ones.
