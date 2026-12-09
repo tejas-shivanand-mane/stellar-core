@@ -8,6 +8,7 @@
 #include "main/Config.h"
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include "scp/LocalNode.h"
 #include "util/Logging.h"
 #include "xdrpp/marshal.h"
@@ -20,8 +21,7 @@ namespace
 {
 enum Kind : uint32_t
 {
-    ClientWork,
-    Proposal,
+    Proposal = 1, // wire value 0 was retired with client forwarding
     Prepare,
     Commit,
     ViewChange,
@@ -53,12 +53,10 @@ struct OverlayManagerImpl::PbftRuntime
     Hash domain;
     uint64_t seq = 1, base = 1, view = 1;
     bool changing = false;
-    bool synthetic = false;
-    Clock::time_point deadline{}, retry{}, lastFetch{}, lastRepeat{},
+    Clock::time_point deadline{}, lastFetch{}, lastRepeat{},
         lastStatus{};
     uint64_t highestSeen = 1;
-    std::string pending; // ingress keeps its client requests until execution
-    std::vector<ClientAck> acks;
+    std::string pending;
     std::string candidate;
     std::optional<PbftPacket> proposal, prepared, required, ownChange;
     ExperimentBatchCache batches{BatchRules::PBFT, SERVER_BATCH_SIZE};
@@ -186,6 +184,7 @@ struct OverlayManagerImpl::PbftRuntime
     validValue(PbftPacket const& p, uint64_t atView)
     {
         return p.valueView >= base && p.valueView <= atView &&
+               clientOpGroup(p.value, SERVER_BATCH_SIZE) == seq - 1 &&
                batches.get(p.value) &&
                valueDigest(p.valueView, p.value) == p.digest;
     }
@@ -211,46 +210,19 @@ struct OverlayManagerImpl::PbftRuntime
     void
     input()
     {
-        if (!owner.mApp.getConfig().SEND_CUSTOM_MESSAGE ||
-            (!g_clientListenerActive && !synthetic))
+        if (!g_clientListenerActive)
             return;
         if (pending.empty())
         {
-            TransactionBatch b;
-            if (g_clientListenerActive)
-            {
-                if (!tryBuildServerBatch(b, acks))
-                    return;
-            }
-            else
-            {
-                b = makeSyntheticYCSBBatch(
-                    owner.mApp, KeyUtils::toShortString(members[self]),
-                    txn_count, SERVER_BATCH_SIZE);
-            }
-            txn_count += b.transactions.size();
-            pending = b.serialize();
-            if (!batches.get(pending))
-                throw std::invalid_argument(
-                    "PBFT client batch exceeds the wire limit or is invalid");
-        }
-        auto now = Clock::now();
-        if (retry > now)
-            return;
-        bool retransmit = retry != Clock::time_point{};
-        retry = now + std::chrono::milliseconds(
-                          std::max<uint64_t>(100, PBFT_TIMEOUT_MS / 2));
-        candidate = pending;
-        arm();
-        if (leader(view) != self || retransmit)
-        {
-            auto w = packet(ClientWork);
-            w.value = pending;
-            // Wake backups if a primary stops before sending its proposal.
-            if (retransmit)
-                send(w);
-            else
-                send(w, leader(view));
+            TransactionBatch batch;
+            if (!clientOpWindow().take(batch))
+                return;
+            pending = batch.serialize();
+            if (clientOpGroup(pending, SERVER_BATCH_SIZE) != seq - 1 ||
+                !batches.get(pending))
+                throw std::invalid_argument("Invalid PBFT client batch");
+            candidate = pending;
+            arm();
         }
         propose();
     }
@@ -537,17 +509,14 @@ struct OverlayManagerImpl::PbftRuntime
         if (!batch)
             throw std::runtime_error("Invalid PBFT decision batch");
         applyExperimentBatch(*batch, g_kvStore);
-        if (!pending.empty() && pending == d.value)
+        auto acks = clientOpWindow().finish(seq - 1);
+        if (!acks.empty())
         {
-            if (!acks.empty())
-            {
-                auto h = sha256(pending);
-                g_blockClientAcks[BlockKey{seq, h}] = std::move(acks);
-                ackClientBatchesForBlock(seq, h);
-            }
-            pending.clear();
-            acks.clear();
+            auto h = sha256(d.value);
+            g_blockClientAcks[{seq, h}] = std::move(acks);
+            ackClientBatchesForBlock(seq, h);
         }
+        pending.clear();
         CLOG_INFO(Overlay,
                   "[PBFT COMMITTED-LOCAL] view={} seq={} digest={} txns={}",
                   d.view, seq, hexAbbrev(d.digest), batch->size());
@@ -565,7 +534,6 @@ struct OverlayManagerImpl::PbftRuntime
         requested.clear();
         candidate.clear();
         changing = false;
-        retry = {};
         auto early = std::move(nextPackets);
         nextPackets.clear();
         auto replaySeq = seq;
@@ -596,7 +564,7 @@ struct OverlayManagerImpl::PbftRuntime
     void
     receive(uint32_t sender, uint64_t s, PbftPacket const& p)
     {
-        if (!s || !p.view || p.kind > Status)
+        if (!s || !p.view || p.kind < Proposal || p.kind > Status)
             return;
         if (p.kind == Status)
         {
@@ -630,15 +598,6 @@ struct OverlayManagerImpl::PbftRuntime
         }
         switch (p.kind)
         {
-        case ClientWork:
-            if (candidate.empty() && batches.get(p.value))
-                candidate = p.value;
-            if (!candidate.empty())
-            {
-                arm();
-                propose();
-            }
-            break;
         case Proposal:
         case Prepare:
         case Commit:
@@ -699,7 +658,6 @@ OverlayManagerImpl::pbftProp()
 {
     if (mPbft)
     {
-        mPbft->synthetic = !g_clientListenerActive;
         mPbft->input();
     }
 }

@@ -35,8 +35,8 @@ def summarize_shabdiz_trace(node_dirs):
                     executed_at[node, view] = stamp
                 elif stage == 'select':
                     selected[node, view].append((stamp, block))
-                elif stage == 'batch_built' and name == 'node-1':
-                    fills[block].append(int(row['batch_ready_unix_us']))
+                elif stage == 'batch_built':
+                    fills[node, block].append(int(row['batch_ready_unix_us']))
                 if stage == 'enqueue':
                     if kind == 0:
                         fast_proposed.setdefault((node, view), stamp)
@@ -74,6 +74,7 @@ def summarize_shabdiz_trace(node_dirs):
     before_entry = after_entry = between_events = 0
     ready_at_leader = 0
     waits = []
+    direct_waits = []
     for (leader, v), proposed in fast_proposed.items():
         if leader == ingress or len(selected[leader, v]) != 1:
             continue
@@ -84,6 +85,9 @@ def summarize_shabdiz_trace(node_dirs):
         if parent_exec is not None:
             leader_matched += 1
             overlaps += proposed < parent_exec
+        local_fills = fills[leader, batch]
+        if len(local_fills) == 1 and 0 < local_fills[0] <= proposed:
+            direct_waits.append(proposed - local_fills[0])
         forwards = work_sends[leader, batch]
         received = work_received[ingress, leader, batch]
         if len(forwards) != 1 or len(received) != 1:
@@ -92,8 +96,8 @@ def summarize_shabdiz_trace(node_dirs):
         matched += 1
         early += sender_view < v
         ready_at_leader += received[0] < v - 1
-        if len(fills[batch]) == 1 and 0 <= fills[batch][0] <= sent:
-            ready = fills[batch][0]
+        if len(fills[ingress, batch]) == 1 and 0 <= fills[ingress, batch][0] <= sent:
+            ready = fills[ingress, batch][0]
             waits.append(sent - ready)
             if v in ingress_entered:
                 last_old, first_new = ingress_entered[v]
@@ -108,8 +112,12 @@ def summarize_shabdiz_trace(node_dirs):
                 full_matched += 1
                 full_before += ready < ingress_parent
     print(f'Remote fast proposals enqueued before the leader executed their parent: {overlaps}/{leader_matched}.')
-    print(f'Unique matched batches sent before ingress entered the target view: {early}/{matched}.')
-    print(f'Those batches received before the successor committed its parent: {ready_at_leader}/{matched}.')
+    if direct_waits:
+        print(f'Median time from the last direct client write at the remote leader to its proposal: '
+              f'{median(direct_waits):.0f} µs ({len(direct_waits)} batches).')
+    if matched:
+        print(f'Unique matched batches sent before ingress entered the target view: {early}/{matched}.')
+        print(f'Those batches received before the successor committed its parent: {ready_at_leader}/{matched}.')
     if waits:
         print(f'Batch full relative to ingress entering the target view: {before_entry} before, '
               f'{after_entry} after, {between_events} within the transition timestamp bounds.')

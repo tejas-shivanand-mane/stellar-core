@@ -31,7 +31,7 @@ using PaperShabdiz = ShabdizConsensus<NodeID, Hash>;
 namespace
 {
 constexpr uint32_t WIRE_VERSION = 2; // epoch-scoped consensus messages
-constexpr uint32_t WORK_BATCH = 100;
+constexpr uint32_t TRACE_CLIENT_BATCH = 100;
 constexpr size_t BLOCK_CACHE_SIZE = ShabdizArchive::Options{}.memoryBlocks;
 using Clock = std::chrono::steady_clock;
 // Each replica is a separate process. Include startup and peer discovery in
@@ -200,18 +200,13 @@ struct ShabdizRuntime
     std::deque<Hash> cacheOrder;
     std::map<Hash, std::string> work;
     std::deque<Hash> workOrder;
-    std::map<Hash, std::vector<ClientAck>> localAcks;
-    std::map<Hash, std::set<NodeID>> forwardedTo;
     Hash applied{};
     int64_t profilePreviousExecutionUs = 0;
     bool started = false, timerArmed = false, forced = false, pumping = false;
-    uint64_t generation = 0, forwardedView = 0, forwardedEpoch = 0;
-    std::optional<Hash> forwardedFastParent, lastVotedParent;
-    uint64_t workSends = 0, workPayloadBytes = 0, workAheadSends = 0;
+    uint64_t generation = 0, loggedEpoch = 0;
     uint64_t timingView = 0, timingPrepared = 0;
     Clock::time_point eligibleAt{};
     uint64_t fastProposals = 0, slowProposals = 0, collects = 0, wishes = 0;
-    bool newWork = false, retryWork = false;
     Clock::time_point deadline, retry;
     uint64_t timedFirstView = 0, timedCollects = 0, timedProposals = 0;
     int64_t armedAtUs = 0, firstCollectUs = 0, lastProposalUs = 0;
@@ -225,7 +220,7 @@ struct ShabdizRuntime
         auto result = parseShabdizBatch(data, SERVER_BATCH_SIZE);
         if (!result)
             return nullptr;
-        if (CLIENT_OP_WINDOW && !clientOpGroup(data, SERVER_BATCH_SIZE))
+        if (!clientOpGroup(data, SERVER_BATCH_SIZE))
             return nullptr;
         it = parsed.emplace(id, std::move(*result)).first;
         parsedOrder.push_back(id);
@@ -275,7 +270,7 @@ struct ShabdizRuntime
         return false;
     }
     decltype(work)::const_iterator
-    nextWork(Hash parent, bool localOnly) const
+    nextWork(Hash parent) const
     {
         // Exclude batches already on the proposed ancestry, including blocks
         // committed by the engine but not yet applied by the adapter.
@@ -293,7 +288,7 @@ struct ShabdizRuntime
         for (auto const& id : workOrder)
         {
             auto it = work.find(id);
-            if (it != work.end() && (!localOnly || localAcks.count(id)) && !onBranch.count(id))
+            if (it != work.end() && !onBranch.count(id))
                 return it;
         }
         return work.end();
@@ -301,17 +296,17 @@ struct ShabdizRuntime
     std::optional<std::string>
     nextData(Hash const& parent)
     {
-        if (CLIENT_OP_WINDOW && engine->view() % 17 == 0 &&
+        if (engine->view() % 17 == 0 &&
             timingView != engine->view() && engine->fastProposalParent() == parent)
         {
             timingView = engine->view();
             eligibleAt = Clock::now();
         }
-        auto it = nextWork(parent, false);
+        auto it = nextWork(parent);
         if (it == work.end())
             return {};
         if (trace)
-            trace->record(*engine, "select", WORK_BATCH, engine->view(), it->first, self);
+            trace->record(*engine, "select", TRACE_CLIENT_BATCH, engine->view(), it->first, self);
         return it->second;
     }
 };
@@ -365,16 +360,9 @@ OverlayManagerImpl::initializePaperShabdiz()
               "[SHABDIZ CONFIG] members={} quorum={} leader=round-robin skip_disconnected={} "
               "prepared_pipeline=true fast_path_only={} archive=none "
               "archive_format=memory_only archive_batch_blocks=0 "
-              "archive_memory_blocks={} forward_ahead={}",
+              "archive_memory_blocks={}",
               r->members.size(), r->engine->quorum(), !SHABDIZ_FAST_PATH_ONLY,
-              SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE, SHABDIZ_FORWARD_AHEAD);
-    if (CLIENT_OP_WINDOW)
-    {
-        if (currentWorkload != WORKLOAD_W)
-            throw std::invalid_argument("Shabdiz operation delivery requires WORKLOAD_W");
-        CLOG_INFO(Overlay, "[SHABDIZ OP DELIVERY] mode={} port={} ack_node={}",
-                  CLIENT_OP_DELIVERY, CLIENT_PORT, cfg.SEND_CUSTOM_MESSAGE);
-    }
+              SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE);
     if (cfg.SEND_CUSTOM_MESSAGE)
     {
         // Join a delayed commit's view to its configured validator name.
@@ -394,7 +382,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
         return;
     r.pumping = true;
     auto reset = gsl::finally([&r]() { r.pumping = false; });
-    if (CLIENT_OP_WINDOW && mApp.getConfig().SEND_CUSTOM_MESSAGE)
+    if (mApp.getConfig().SEND_CUSTOM_MESSAGE)
     {
         auto prepared = r.engine->prepared();
         if (prepared.view && prepared.view % 17 == 0 && r.timingPrepared != prepared.view)
@@ -429,8 +417,8 @@ OverlayManagerImpl::pumpPaperShabdiz()
             auto id = sha256(b.data);
             size_t appliedTxns = 0;
             // The client request sequence also covers late replays beyond the block cache.
-            auto group = CLIENT_OP_WINDOW ? std::stoull(b.data) / SERVER_BATCH_SIZE : 0;
-            bool executed = CLIENT_OP_WINDOW ? clientOpWindow().executed(group) : r.executed(id);
+            auto group = std::stoull(b.data) / SERVER_BATCH_SIZE;
+            bool executed = clientOpWindow().executed(group);
             if (!executed)
             {
                 auto batch = r.batch(b.data, id);
@@ -441,24 +429,15 @@ OverlayManagerImpl::pumpPaperShabdiz()
                 if (LOCAL_BLOCK_PROFILE && appliedTxns && mApp.getConfig().SEND_CUSTOM_MESSAGE)
                     blockProfile::executed(id, b.view, r.profilePreviousExecutionUs);
                 r.archive.put("e-" + binToHex(id), {});
-                if (CLIENT_OP_WINDOW)
-                {
-                    // Every replica constructs a group from consecutive request IDs.
-                    auto pending = clientOpWindow().finish(group);
-                    if (!pending.empty())
-                        r.localAcks[id] = std::move(pending);
-                }
-                auto acks = r.localAcks.find(id);
-                if (acks != r.localAcks.end())
+                auto acks = clientOpWindow().finish(group);
+                if (!acks.empty())
                 {
                     auto key = BlockKey{b.view, b.hash};
-                    g_blockClientAcks[key] = std::move(acks->second);
-                    r.localAcks.erase(acks);
+                    g_blockClientAcks[key] = std::move(acks);
                     appliedAcks.push_back(key);
                 }
             }
             r.work.erase(id);
-            r.forwardedTo.erase(id);
             r.applied = b.hash;
             CLOG_INFO(
                 Overlay,
@@ -474,8 +453,9 @@ OverlayManagerImpl::pumpPaperShabdiz()
         r.engine->workAvailable();
     }
     auto outgoing = r.engine->takeOutgoing();
-    if (r.forwardedEpoch != r.engine->leaderEpoch())
+    if (r.loggedEpoch != r.engine->leaderEpoch())
     {
+        r.loggedEpoch = r.engine->leaderEpoch();
         std::string excluded;
         for (auto const& id : r.engine->excludedProposers())
         {
@@ -486,23 +466,8 @@ OverlayManagerImpl::pumpPaperShabdiz()
         CLOG_INFO(Overlay, "[SHABDIZ LEADER POOL] epoch={} eligible={} excluded={} quorum={}",
                   r.engine->leaderEpoch(), r.engine->proposerCount(), excluded, r.engine->quorum());
     }
-    // Forward-ahead assigns one batch to each known fast proposer, even if
-    // more batches are queued for later rotations.
-    bool hasLocalWork = !CLIENT_OP_BROADCAST && !r.localAcks.empty();
-    bool targetFastLeader = hasLocalWork &&
-                            (SHABDIZ_FORWARD_AHEAD || r.localAcks.size() <= 2);
-    auto parent = targetFastLeader ? r.engine->fastProposalParent() : std::nullopt;
-    // Collection can open in the same view. Reconsider a skipped batch as
-    // soon as the fast parent changes, even without new client input.
-    auto votedParent = SHABDIZ_FORWARD_AHEAD && hasLocalWork
-                           ? r.engine->votedParentForSuccessor() : std::nullopt;
-    bool forwardWork = r.forwardedFastParent != parent || r.lastVotedParent != votedParent ||
-                       r.newWork || r.forwardedView != r.engine->view() ||
-                       r.forwardedEpoch != r.engine->leaderEpoch();
-    // Building the merged peer map copies one entry per connection. Most
-    // individual votes need neither a broadcast nor any client forwarding.
     std::map<NodeID, Peer::pointer> peers;
-    if (!outgoing.empty() || (forwardWork && hasLocalWork))
+    if (!outgoing.empty())
         peers = getAuthenticatedPeers();
     for (auto const& out : outgoing)
     {
@@ -533,7 +498,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
                       out.message.kind == PaperShabdiz::Kind::Collect ? "collect" : "proposal",
                       std::chrono::duration_cast<std::chrono::microseconds>(now).count());
         }
-        if (CLIENT_OP_WINDOW && out.message.kind == PaperShabdiz::Kind::FastProposal &&
+        if (out.message.kind == PaperShabdiz::Kind::FastProposal &&
             r.timingView == out.message.view)
         {
             auto wait = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - r.eligibleAt);
@@ -612,91 +577,6 @@ OverlayManagerImpl::pumpPaperShabdiz()
                   r.lastProposalUs, r.engine->committed().view);
         r.timedFirstView = 0;
     }
-    // Client ingress is transport, not an extra all-to-all consensus phase.
-    // Forward to the next eligible proposer; it can buffer the work while
-    // the quorum skips a disconnected slot. Retry on view changes or the retry tick.
-    // The leader's paper proposal supplies the batch to all other replicas.
-    if (forwardWork)
-    {
-        ingressProfile::WorkScope work("select_or_forward_work");
-        r.newWork = false;
-        r.forwardedFastParent = parent;
-        r.lastVotedParent = votedParent;
-        r.forwardedView = r.engine->view();
-        r.forwardedEpoch = r.engine->leaderEpoch();
-        auto sendBatch = [&](auto const& peer, auto const& batch, bool retry, bool ahead) {
-            auto const& [id, data] = *batch;
-            auto& sent = r.forwardedTo[id];
-            if (!retry && sent.count(peer->first))
-                return;
-            ingressProfile::WorkScope work("forward_client_work");
-            ShabdizPacket p{};
-            p.wireVersion = WIRE_VERSION;
-            p.kind = WORK_BATCH;
-            p.blockHash = id;
-            p.data = data;
-            p.origin = r.self;
-            auto msg = wireMessage(p);
-            if (r.trace)
-                r.trace->record(*r.engine, "enqueue", WORK_BATCH, 0, id, peer->first);
-            if (blockProfile::sampled(id))
-                blockProfile::record("send", id, 0, Clock::now(), 0,
-                                     mApp.getConfig().toStrKey(peer->first, true));
-            peer->second->sendMessage(std::move(msg));
-            ++r.workSends;
-            r.workAheadSends += ahead;
-            r.workPayloadBytes += data.size();
-            sent.insert(peer->first);
-        };
-        auto const& leader = r.engine->workLeader();
-        auto peer = peers.find(leader);
-        bool fast = parent.has_value() && !r.retryWork;
-        // A voted fast block can already be prepared while this view waits
-        // for its predecessor to commit. Its leader already has its payload.
-        bool currentHasProposal =
-            !r.retryWork && (votedParent || (parent && r.engine->votedForCurrentProposal()));
-        if (!(leader == r.self) && peer != peers.end() && hasLocalWork && !currentHasProposal)
-        {
-            // A fast proposer needs one new batch. Its prepared parent may
-            // still be awaiting an ACK. Keep that batch and any later work at
-            // ingress for rotation. Fall back to ordinary forwarding on a
-            // missing parent, during collection, or on the periodic retry.
-            auto block = parent ? r.cache.find(*parent) : r.cache.end();
-            bool singleBatch = fast && (*parent == r.applied || block != r.cache.end());
-            auto selected = r.workOrder.end();
-            if (singleBatch)
-                selected = std::find_if(r.workOrder.begin(), r.workOrder.end(),
-                    [&](Hash const& id) {
-                        auto it = r.work.find(id);
-                        return it != r.work.end() && r.localAcks.count(id) &&
-                               (block == r.cache.end() || it->second != block->second.data);
-                    });
-            for (auto const& ack : r.localAcks)
-            {
-                auto const& id = ack.first;
-                if (singleBatch && (selected == r.workOrder.end() || *selected != id))
-                    continue;
-                auto it = r.work.find(id);
-                if (it == r.work.end())
-                    continue;
-                sendBatch(peer, it, r.retryWork, false);
-            }
-        }
-        if (votedParent && !r.retryWork)
-        {
-            auto const& successor = r.engine->leader(r.engine->view() + 1);
-            auto dest = peers.find(successor);
-            if (!(successor == r.self) && dest != peers.end())
-            {
-                auto batch = r.nextWork(*votedParent, true);
-                if (batch != r.work.end())
-                    sendBatch(dest, batch, false, true);
-            }
-        }
-        r.retryWork = false;
-    }
-    // Queue authorized consensus traffic and forward pending work before
-    // writing client sockets. Every block in appliedAcks was executed above.
     for (auto const& key : appliedAcks)
         ackClientBatchesForBlock(key.view, key.blockHash);
     if (!SHABDIZ_FAST_PATH_ONLY && r.generation != r.engine->timerGeneration())
@@ -748,42 +628,28 @@ OverlayManagerImpl::tickPaperShabdiz()
             return;
         r.started = true;
         r.retry = Clock::now() + std::chrono::seconds(1);
-        if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && !g_clientListenerActive)
+        if (!g_clientListenerActive)
             startClientListener(CLIENT_PORT);
         r.engine->start();
         CLOG_INFO(Overlay,
                   "Shabdiz started; fixed quorum connected, fast_path_only={}",
                   SHABDIZ_FAST_PATH_ONLY);
     }
-    // SEND_CUSTOM_MESSAGE remains the client ingress selector, not leader(v).
-    // Queue full batches locally for the routing decision in the pump.
-    if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && g_clientListenerActive)
+    if (g_clientListenerActive)
     {
         TransactionBatch batch;
-        std::vector<ClientAck> acks;
         Clock::time_point filledAt;
-        while (CLIENT_OP_WINDOW ? clientOpWindow().take(batch) :
-               tryBuildServerBatch(batch, acks, (r.trace || LOCAL_BLOCK_PROFILE) ? &filledAt : nullptr))
+        while (clientOpWindow().take(batch, &filledAt))
         {
             auto data = batch.serialize();
             auto id = sha256(data);
             if (!r.batch(data, id))
                 throw std::runtime_error("Invalid local Shabdiz batch");
             if (r.trace)
-                r.trace->record(*r.engine, "batch_built", WORK_BATCH, 0, id, r.self, {}, {}, filledAt);
-            if (!CLIENT_OP_WINDOW && blockProfile::sampled(id))
+                r.trace->record(*r.engine, "batch_built", TRACE_CLIENT_BATCH, 0, id, r.self, {}, {}, filledAt);
+            if (blockProfile::sampled(id))
                 blockProfile::record("ready", id, 0, filledAt);
-            bool added = r.addWork(id, data);
-            if (!added && CLIENT_OP_WINDOW)
-                continue;
-            // The ingress routing table also marks locally submitted work.
-            // In the operation experiment the window owns ACKs until execution.
-            if (mApp.getConfig().SEND_CUSTOM_MESSAGE)
-            {
-                auto& local = r.localAcks[id];
-                local.insert(local.end(), acks.begin(), acks.end());
-            }
-            r.newWork = true;
+            r.addWork(id, data);
         }
     }
     if (!COLLECTION_START_VIEW && !SHABDIZ_FAST_PATH_ONLY && !r.forced &&
@@ -842,14 +708,12 @@ OverlayManagerImpl::tickPaperShabdiz()
             r.engine->setUnavailableLeaders(std::move(unavailable));
         }
         r.engine->retransmit();
-        r.newWork = true;
-        r.retryWork = true;
         CLOG_INFO(Overlay,
                   "[SHABDIZ STATE] view={} prepared={} committed={} fast={} "
-                  "slow={} collects={} wishes={} work_sends={} work_payload_bytes={} work_ahead_sends={}",
+                  "slow={} collects={} wishes={}",
                   r.engine->view(), r.engine->prepared().view,
                   r.engine->committed().view, r.fastProposals, r.slowProposals,
-                  r.collects, r.wishes, r.workSends, r.workPayloadBytes, r.workAheadSends);
+                  r.collects, r.wishes);
         auto archive = r.archive.stats();
         CLOG_INFO(
             Overlay,
@@ -901,54 +765,37 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
         CLOG_WARNING(Overlay, "[SHABDIZ REJECT] malformed packet");
         return;
     }
-    if (p.wireVersion != WIRE_VERSION)
+    if (p.wireVersion != WIRE_VERSION || p.kind > static_cast<uint32_t>(PaperShabdiz::Kind::PoolReady))
         return;
-    if (p.kind == WORK_BATCH)
+    auto m = decode(p);
+    m.epoch = cm.dependencyVp;
+    if (ingressProfile::history)
     {
-        ingressProfile::identify("receive_client_work");
-        if (CLIENT_OP_BROADCAST || !(p.origin == sender) || p.hasBlock || !p.dependencies.empty() ||
-            !p.selected.empty() || sha256(p.data) != p.blockHash ||
-            !r.batch(p.data, p.blockHash))
-            return;
-        bool added = r.addWork(p.blockHash, p.data);
-        if (added && blockProfile::sampled(p.blockHash))
-            blockProfile::record("admit", p.blockHash);
-        r.engine->workAvailable();
+        using Kind = PaperShabdiz::Kind;
+        if (m.kind == Kind::Prepare || m.kind == Kind::Commit)
+            ingressProfile::identify(m.kind == Kind::Prepare ? "prepare_vote" : "commit_vote");
+        else if (m.kind == Kind::FastProposal || m.kind == Kind::SlowProposal)
+            ingressProfile::identify("receive_proposal");
     }
-    else
+    bool blockMessage = m.kind == PaperShabdiz::Kind::FastProposal ||
+                        m.kind == PaperShabdiz::Kind::SlowProposal ||
+                        m.kind == PaperShabdiz::Kind::BlockData;
+    if (m.block.has_value() != blockMessage ||
+        (!blockMessage && !p.data.empty()) ||
+        (m.kind != PaperShabdiz::Kind::Ready && !m.dependencies.empty()) ||
+        (m.kind != PaperShabdiz::Kind::SlowProposal &&
+         m.kind != PaperShabdiz::Kind::LeaderPool && !m.selected.empty()))
+        return;
+    if (LOCAL_BLOCK_PROFILE && m.kind == PaperShabdiz::Kind::FastProposal &&
+        mApp.getConfig().SEND_CUSTOM_MESSAGE)
     {
-        if (p.kind > static_cast<uint32_t>(PaperShabdiz::Kind::PoolReady))
-            return;
-        auto m = decode(p);
-        m.epoch = cm.dependencyVp;
-        if (ingressProfile::history)
-        {
-            using Kind = PaperShabdiz::Kind;
-            if (m.kind == Kind::Prepare || m.kind == Kind::Commit)
-                ingressProfile::identify(m.kind == Kind::Prepare ? "prepare_vote" : "commit_vote");
-            else if (m.kind == Kind::FastProposal || m.kind == Kind::SlowProposal)
-                ingressProfile::identify("receive_proposal");
-        }
-        bool blockMessage = m.kind == PaperShabdiz::Kind::FastProposal ||
-                            m.kind == PaperShabdiz::Kind::SlowProposal ||
-                            m.kind == PaperShabdiz::Kind::BlockData;
-        if (m.block.has_value() != blockMessage ||
-            (!blockMessage && !p.data.empty()) ||
-            (m.kind != PaperShabdiz::Kind::Ready && !m.dependencies.empty()) ||
-            (m.kind != PaperShabdiz::Kind::SlowProposal &&
-             m.kind != PaperShabdiz::Kind::LeaderPool && !m.selected.empty()))
-            return;
-        if (LOCAL_BLOCK_PROFILE && m.kind == PaperShabdiz::Kind::FastProposal &&
-            mApp.getConfig().SEND_CUSTOM_MESSAGE)
-        {
-            auto seen = Clock::now();
-            auto id = sha256(m.block->data);
-            if (blockProfile::sampled(id))
-                blockProfile::proposalSeen(id, m.view, mApp.getConfig().toStrKey(sender, true),
-                                           overlayReadyAt, handler, seen);
-        }
-        r.engine->receive(sender, m);
+        auto seen = Clock::now();
+        auto id = sha256(m.block->data);
+        if (blockProfile::sampled(id))
+            blockProfile::proposalSeen(id, m.view, mApp.getConfig().toStrKey(sender, true),
+                                       overlayReadyAt, handler, seen);
     }
+    r.engine->receive(sender, m);
     if (r.trace)
         r.trace->record(*r.engine, "receive", p.kind, p.view, p.blockHash, sender,
                         overlayReadyAt, handler);

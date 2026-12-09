@@ -131,8 +131,7 @@ class OverlayManagerImpl : public OverlayManager
     bool advanceTetraBFT(uint64_t seq);
     bool advanceForgetIT(uint64_t seq);
     void tickForgetIT();
-    void stageForgetITClientWork();
-    void forwardForgetITClientWork(uint64_t seq);
+    void stageNormalClientWork();
     int64_t mForgetProfilePreviousExecutionUs = 0;
     std::chrono::steady_clock::time_point mForgetEligibleAt{};
     uint64_t mForgetTimedVote = 0;
@@ -159,11 +158,11 @@ class OverlayManagerImpl : public OverlayManager
         bool tetraVoted = false;
         bool tetraNotarized = false;
         std::unique_ptr<ForgetITConsensus<NodeID>> forget;
-        uint64_t forgetInputRetryAt = 0;
         std::vector<std::pair<NodeID, ForgetITConsensus<NodeID>::Message>>
             forgetEarly;
         std::unique_ptr<ITHSBlogConsensus<NodeID>> iths;
         std::string ithsInput;
+        uint64_t ithsStartEpoch = 0;
         std::vector<std::pair<NodeID, ITHSBlogPacket>> ithsEarly;
         SimpleITNormal<NodeID, Hash> simple;
         Hash digest;
@@ -174,24 +173,16 @@ class OverlayManagerImpl : public OverlayManager
     std::set<NodeID> mNormalMembers;
     std::optional<NodeID> mNormalLeader;
     std::map<uint64_t, NormalSlot> mNormalSlots;
-    uint64_t mNormalNextSeq = 1; // next IT-HS instance at the ingress
+    uint64_t mNormalNextGroup = 0; // next real input after the ready prefix
     uint64_t mNormalReady = 0;   // next proposal may overlap current commit
     uint64_t mNormalNotarized = 0;
     uint64_t mNormalLastReal = 0;
     std::vector<NodeID> mNormalLeaders;
-    struct NormalWork
-    {
-        std::string data;
-        std::chrono::steady_clock::time_point forwarded{};
-    };
-    std::map<uint64_t, NormalWork> mNormalWork;
+    std::map<uint64_t, std::string> mNormalWork; // keyed by client group, independent of slot
     NodeID const& normalLeader(uint64_t seq) const;
     Hash normalDigest(uint64_t seq, Hash const& parent,
                       std::string const& data) const;
     bool normalTakeWork(uint64_t seq, std::string& data);
-    bool normalSendWork(NodeID const& recipient, uint64_t seq,
-                        std::string const& data, Hash const& digest);
-    void normalReceiveWork(CustomMessage const& cm, NodeID const& sender);
     uint64_t mNormalExecuted = 0;
     size_t mNormalQuorum = 0;
     bool normalPathEnabled() const;

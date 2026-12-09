@@ -80,7 +80,7 @@ for i in $(seq 0 $(( NUM_SERVERS - 1 ))); do
     CFG="$BASE_DIR/$NODE/stellar-core.cfg"
     echo "Starting $NODE..."
     $SRUN --nodes=1 --ntasks=1 --cpus-per-task=2 \
-        --export=ALL,LD_LIBRARY_PATH=$GCC_LIBS \
+        --nodelist="${SERVER_HOSTS[$i]}" --export=ALL,LD_LIBRARY_PATH=$GCC_LIBS \
         $STELLAR_CORE run --conf $CFG &
 done
 
@@ -91,11 +91,12 @@ sleep $WAIT_TIME
 
 # --- Run shab_client on dedicated client node ---
 NODE1_IP=$(sed -n '1p' $STELLAR_DIR/tsm_ips.txt)
-echo "Running shab_client on $CLIENT_HOST targeting node1 at $NODE1_IP..."
+mapfile -t PEER_ENDPOINTS < <(awk 'NR > 1 {print $1 ":12000"}' "$STELLAR_DIR/tsm_ips.txt")
+echo "Running shab_client on $CLIENT_HOST with all $NUM_SERVERS replicas..."
 $SRUN --nodes=1 --ntasks=1 --cpus-per-task=2 \
     --nodelist=$CLIENT_HOST \
     --export=ALL,LD_LIBRARY_PATH=$GCC_LIBS \
-    $STELLAR_DIR/shab_client $NODE1_IP 12000 400 4800000 100 0
+    "$STELLAR_DIR/shab_client" "$NODE1_IP" 12000 400 4800000 100 0 0 1 "${PEER_ENDPOINTS[@]}"
 
 # --- Cleanup ---
 echo "Experiment done, shutting down stellar-core nodes..."

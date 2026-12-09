@@ -1,8 +1,9 @@
-// Server-side staging for the single-client, write-only delivery experiment.
+// Deterministic server-side grouping of writes delivered by the clients.
 #pragma once
 #include "overlay/CustomProtocolTypes.h"
 #include "overlay/experiments/ClientAckStream.h"
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <optional>
 #include <string_view>
@@ -12,7 +13,7 @@
 
 namespace stellar::experiment
 {
-// Both protocols use exactly the same operation groups even if different
+// All replicas use exactly the same operation groups even if different
 // client threads reach different replicas first.
 inline std::optional<uint64_t>
 clientOpGroup(std::string_view bytes, size_t size)
@@ -49,6 +50,7 @@ class ClientOpWindow
         std::map<uint64_t, CustomTransaction> ops;
         std::vector<ClientAck> acks;
         bool taken = false;
+        std::chrono::steady_clock::time_point filledAt{};
     };
     size_t const mSize;
     uint64_t mFirst = 0;
@@ -75,13 +77,17 @@ class ClientOpWindow
         if (g.taken)
             return Admission::Buffered;
         g.ops.try_emplace(txn.txnId, std::move(txn));
-        return g.ops.size() == mSize ? Admission::Ready : Admission::Buffered;
+        if (g.ops.size() != mSize)
+            return Admission::Buffered;
+        if (g.filledAt == std::chrono::steady_clock::time_point{})
+            g.filledAt = std::chrono::steady_clock::now();
+        return Admission::Ready;
     }
 
-    // Global request IDs come from one client process, across all its sockets.
+    // Write IDs are interleaved across client processes, independently of READs.
     // Assemble the same bytes at every replica even if its sockets interleave.
     bool
-    take(TransactionBatch& batch)
+    take(TransactionBatch& batch, std::chrono::steady_clock::time_point* filledAt = nullptr)
     {
         std::lock_guard lock(mMutex);
         for (uint64_t index = mFirst; index - mFirst < 2; ++index)
@@ -100,6 +106,8 @@ class ClientOpWindow
             batch.transactions.reserve(mSize);
             for (auto& item : g.ops)
                 batch.transactions.push_back(std::move(item.second));
+            if (filledAt)
+                *filledAt = g.filledAt;
             g.ops.clear();
             g.taken = true;
             return true;

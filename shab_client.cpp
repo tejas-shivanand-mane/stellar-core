@@ -35,24 +35,32 @@ static int CLIENT_THREADS = 1;
 // If you later confirm it is thread-safe and this becomes a bottleneck,
 // you can remove this mutex.
 static std::mutex g_workloadMutex;
+// Each process owns one residue class of write IDs. READs do not create
+// gaps in the deterministic server-side batches. ACK IDs stay socket-local.
+static uint64_t g_nextWrite = 0;
+static uint64_t g_clientIndex = 0;
+static uint64_t g_clientCount = 1;
 
 
 
 
 // ---- Serialization ----
 static std::string
-serializeRequest(uint64_t requestId, uint64_t txnId, int workerId)
+serializeRequest(uint64_t requestId, int workerId)
 {
     uint64_t ts =
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
     CustomTransaction txn;
-    txn.txnId = txnId;
+
 
     {
         std::lock_guard<std::mutex> lock(g_workloadMutex);
         txn.payload = stellar::experiment::generateYCSBOp();
+        txn.txnId = txn.payload.compare(0, 5, "READ ") == 0
+                        ? requestId
+                        : g_nextWrite++ * g_clientCount + g_clientIndex;
     }
 
     txn.timestamp = ts;
@@ -311,6 +319,7 @@ struct SharedState
     std::string leaderIp;
     int port;
     std::vector<std::pair<std::string, int>> replicas;
+    std::set<size_t> plannedCrashes; // one-based replica numbers in failure trials
     std::atomic<bool> failed{false};
 
     std::chrono::steady_clock::time_point startTime;
@@ -422,9 +431,7 @@ struct ClientWorker
 
     bool sendRequest(uint64_t requestId)
     {
-        uint64_t txnId = requestId;
-
-        std::string data = serializeRequest(requestId, txnId, workerId);
+        std::string data = serializeRequest(requestId, workerId);
         uint32_t lenNet = htonl((uint32_t)data.size());
 
         auto sendTime = std::chrono::steady_clock::now();
@@ -434,21 +441,23 @@ struct ClientWorker
             inFlight[requestId] = sendTime;
         }
 
-        bool ok;
-        if (stellar::experiment::CLIENT_OP_WINDOW)
+        // One serialized operation per frame, on every replica connection.
+        data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
+        bool ok = sendAll(fd, data.data(), data.size());
+        for (size_t i = 0; ok && i < replicaFds.size(); ++i)
         {
-            // One frame per operation. Every replica gets the same serialized bytes.
-            data.insert(0, reinterpret_cast<char const*>(&lenNet), sizeof(lenNet));
-            ok = sendAll(fd, data.data(), data.size());
-            for (int replica : replicaFds)
+            auto& replica = replicaFds[i];
+            if (replica < 0 || sendAll(replica, data.data(), data.size()))
+                continue;
+            if (shared->plannedCrashes.count(i + 2))
             {
-                if (!ok)
-                    break;
-                ok = sendAll(replica, data.data(), data.size());
+                fprintf(stderr, "Worker %d lost scheduled crash replica %zu\n", workerId, i + 2);
+                close(replica);
+                replica = -1;
             }
+            else
+                ok = false;
         }
-        else
-            ok = sendAll(fd, &lenNet, 4) && sendAll(fd, data.data(), data.size());
 
         if (!ok)
         {
@@ -547,10 +556,6 @@ struct ClientWorker
         {
             uint64_t requestId = 0;
 
-            if (!stellar::experiment::CLIENT_OP_WINDOW && !reserveRequest(requestId))
-            {
-                break;
-            }
 
             {
                 std::unique_lock<std::mutex> lock(mu);
@@ -566,7 +571,7 @@ struct ClientWorker
                 }
             }
 
-            if (stellar::experiment::CLIENT_OP_WINDOW && !reserveRequest(requestId))
+            if (!reserveRequest(requestId))
                 break;
 
             if (!sendRequest(requestId))
@@ -613,11 +618,11 @@ int main(int argc, char* argv[])
     if (argc < 6)
     {
         fprintf(stderr,
-            "Usage: client <leader_ip> <port> "
+            "Usage: client <ack_replica_ip> <port> "
             "<max_in_flight_per_thread> <total_requests> <server_batch_size_hint> "
-            "[duration_sec] [send_interval_us] [client_threads] [replica_ip:port ...]\n"
-            "Example fixed requests: ./client 10.128.0.5 12000 1000 100000 100 0 0 8\n"
-            "Example duration run:   ./client 10.128.0.5 12000 1000 100000 100 60 0 8\n");
+            "<duration_sec> <send_interval_us> <client_threads> <other_replica_ip:port ...>\n"
+            "Example fixed requests: ./client 10.128.0.5 12000 1000 100000 100 0 0 8 10.128.0.6:12000 10.128.0.7:12000 10.128.0.8:12000\n"
+            "Example duration run:   ./client 10.128.0.5 12000 1000 100000 100 60 0 8 10.128.0.6:12000 10.128.0.7:12000 10.128.0.8:12000\n");
 
         return 1;
     }
@@ -646,15 +651,12 @@ int main(int argc, char* argv[])
         CLIENT_THREADS = std::stoi(argv[8]);
     }
 
-    auto const& delivery = stellar::experiment::CLIENT_OP_DELIVERY;
-    if (delivery != "off" && stellar::experiment::currentWorkload != stellar::experiment::WORKLOAD_W)
+    using stellar::experiment::detail::number;
+    g_clientCount = number("STELLAR_EXPERIMENT_CLIENT_COUNT", 1, 1, UINT32_MAX);
+    g_clientIndex = number("STELLAR_EXPERIMENT_CLIENT_INDEX", 0, 0, g_clientCount - 1);
+    if (argc < 10)
     {
-        fprintf(stderr, "Operation delivery requires WORKLOAD_W.\n");
-        return 1;
-    }
-    if ((delivery == "all" && argc < 10) || (delivery != "all" && argc > 9))
-    {
-        fprintf(stderr, "All-replica delivery requires additional replica IPv4:port arguments after client_threads.\n");
+        fprintf(stderr, "Missing replica endpoints after client_threads. Supply every replica, ACK replica first.\n");
         return 1;
     }
     std::set<std::pair<std::string, int>> seen{{shared.leaderIp, shared.port}};
@@ -673,9 +675,22 @@ int main(int argc, char* argv[])
             return 1;
         shared.replicas.emplace_back(ip, port);
     }
-    if (delivery != "off")
-        printf("[CLIENT OP DELIVERY] mode=%s replicas=%zu ack_sources=1\n",
-               delivery.c_str(), seen.size());
+    if (auto raw = std::getenv("STELLAR_EXPERIMENT_CRASH_REPLICAS"))
+    {
+        std::istringstream list(raw);
+        std::string item;
+        while (std::getline(list, item, ','))
+        {
+            size_t index = 0;
+            auto end = item.data() + item.size();
+            auto parsed = std::from_chars(item.data(), end, index);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || index < 2 || index > seen.size())
+                return 1;
+            shared.plannedCrashes.insert(index);
+        }
+    }
+    printf("[CLIENT OP DELIVERY] mode=all replicas=%zu ack_sources=1 client_index=%llu clients=%llu\n",
+           seen.size(), (unsigned long long)g_clientIndex, (unsigned long long)g_clientCount);
     fflush(stdout);
 
     if (CLIENT_THREADS <= 0)
@@ -729,7 +744,6 @@ int main(int argc, char* argv[])
         printf("[BLOCK PROFILE CLIENT] start_us=%lld\n", static_cast<long long>(us));
         fflush(stdout);
     }
-    if (delivery != "off")
     {
         auto wall = std::chrono::system_clock::now().time_since_epoch();
         auto us = std::chrono::duration_cast<std::chrono::microseconds>(wall).count();

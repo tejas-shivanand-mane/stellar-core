@@ -63,12 +63,14 @@ OverlayManagerImpl::startClientListener(int port)
         CLOG_ERROR(Overlay, "Client listener bind failed on port {}", port);
         return;
     }
-    listen(g_clientListenerFd, 128);
+    if (listen(g_clientListenerFd, 128) < 0)
+        throw std::runtime_error("Cannot listen on replica client port");
     g_clientListenerActive = true;
 
     CLOG_INFO(Overlay, "Client listener started on port {}", port);
 
     bool reply = mApp.getConfig().SEND_CUSTOM_MESSAGE;
+    CLOG_INFO(Overlay, "[REPLICA OP DELIVERY] mode=all port={} ack_node={}", port, reply);
     std::thread([this, reply]() {
         while (true)
         {
@@ -157,11 +159,8 @@ OverlayManagerImpl::startClientListener(int port)
 
                         if (op == "READ")
                         {
-                            if (CLIENT_OP_WINDOW)
-                            {
-                                CLOG_WARNING(Overlay, "[CLIENT REJECT] Operation delivery requires writes");
-                                break;
-                            }
+                            if (!reply)
+                                continue;
                             uint64_t ackNet = xdr::swap64le(requestId);
                             if (!connection->sendNetworkIds(&ackNet, 1))
                             {
@@ -181,42 +180,15 @@ OverlayManagerImpl::startClientListener(int port)
                         }
                     }
 
-                    size_t queueSize = 0;
-                    if (CLIENT_OP_WINDOW)
+                    auto status = clientOpWindow().insert(
+                        std::move(txn), {requestId, connection}, reply);
+                    if (status == ClientOpWindow::Admission::Committed && reply)
                     {
-                        if (txn.txnId != requestId)
+                        uint64_t id = xdr::swap64le(requestId);
+                        if (!connection->sendNetworkIds(&id, 1))
                             break;
-                        auto status = clientOpWindow().insert(std::move(txn), {requestId, connection}, reply);
-                        if (status == ClientOpWindow::Admission::Committed && reply)
-                        {
-                            uint64_t id = xdr::swap64le(requestId);
-                            if (!connection->sendNetworkIds(&id, 1))
-                                break;
-                        }
-                        if (status != ClientOpWindow::Admission::Ready)
-                            continue;
-                        queueSize = SERVER_BATCH_SIZE;
                     }
-                    else
-                    {
-                        PendingClientRequest pending{{requestId, connection},
-                                                     std::move(txn)};
-
-                        std::lock_guard<std::mutex> lock(g_clientRequestMutex);
-                        g_clientRequestQueue.push(std::move(pending));
-                        queueSize = g_clientRequestQueue.size();
-                        if ((SHABDIZ_TRACE_AFTER_SEC || LOCAL_BLOCK_PROFILE) && queueSize % SERVER_BATCH_SIZE == 0)
-                            g_batchFilledAt.push(std::chrono::steady_clock::now());
-                    }
-
-                    CLOG_DEBUG(Overlay,
-                               "[CLIENT REQUEST QUEUE] queued requestId={} "
-                               "queueSize={} serverBatchSize={}",
-                               requestId, queueSize, SERVER_BATCH_SIZE);
-
-                    // Trigger prop() only when enough individual requests have
-                    // accumulated to form one server-side block.
-                    if (queueSize >= SERVER_BATCH_SIZE)
+                    if (status == ClientOpWindow::Admission::Ready)
                     {
                         bool expected = false;
                         if (g_propPending.compare_exchange_strong(expected,

@@ -7,6 +7,7 @@
 #include "main/Config.h"
 #include "overlay/OverlayManagerImpl.h"
 #include "overlay/experiments/ExperimentState.h"
+#include "overlay/experiments/ClientOpWindow.h"
 #include "util/Logging.h"
 #include "xdrpp/marshal.h"
 
@@ -69,14 +70,12 @@ OverlayManagerImpl::startITHSBlog(uint64_t seq, std::string const& data,
     mITHSBlogActive.insert(seq);
     if (ingressStart)
     {
-        // Workload initialization, not a consensus vote: distribute the input
-        // and one common epoch. Initial input delivery plus SUGGEST fits the
-        // 2-Delta proposal wait after GST; later views use shared boundaries.
+        // The replicas already receive the input from the client. Only the
+        // synchronized epoch must be announced to start the same instance.
         ITHSBlogPacket start;
         start.wireVersion = 1;
         start.kind = 0;
         start.epochMs = epoch;
-        start.value = data;
         sendITHSBlog(seq, start);
     }
     auto pending = std::move(slot.ithsEarly);
@@ -107,9 +106,10 @@ OverlayManagerImpl::handleITHSBlogMessage(CustomMessage const& cm,
             !packet.epochMs)
             return;
         auto it = mNormalSlots.find(seq);
-        if ((it == mNormalSlots.end() || !it->second.iths ||
+        if (packet.kind && (it == mNormalSlots.end() || !it->second.iths ||
              it->second.ithsInput != packet.value) &&
-            (packet.value.size() > 90000 || !mNormalBatches.get(packet.value)))
+            (packet.value.size() > 90000 || !mNormalBatches.get(packet.value) ||
+             clientOpGroup(packet.value, SERVER_BATCH_SIZE) != seq - 1))
             return;
     }
     catch (std::exception const&)
@@ -118,12 +118,18 @@ OverlayManagerImpl::handleITHSBlogMessage(CustomMessage const& cm,
     }
     if (packet.kind == 0)
     {
-        if (packet.view || packet.lockView || (!mNormalLeader && seq != 1) ||
+        if (!packet.value.empty() || packet.view || packet.lockView || (!mNormalLeader && seq != 1) ||
             (mNormalLeader && !(sender == *mNormalLeader)))
             return;
         if (!mNormalLeader)
             mNormalLeader = sender;
-        startITHSBlog(seq, packet.value, packet.epochMs);
+        if (seq <= mNormalExecuted)
+            return;
+        auto& epoch = mNormalSlots[seq].ithsStartEpoch;
+        if (!epoch)
+            epoch = packet.epochMs;
+        normalProp();
+        return;
     }
     else
     {

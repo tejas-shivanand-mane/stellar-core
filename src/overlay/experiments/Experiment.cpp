@@ -347,7 +347,7 @@ OverlayManagerImpl::tickExperiment()
         // Strict condition: start only after all nodes are connected.
         if (authenticatedPeers == expectedPeers)
         {
-            if ((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && !ENABLE_SCP_TRACKING &&
+            if (!ENABLE_SCP_TRACKING &&
                 !g_clientListenerActive)
             {
                 startClientListener(CLIENT_PORT);
@@ -375,7 +375,7 @@ OverlayManagerImpl::tickExperiment()
     // This prevents the startup race where prop() runs before the client queue
     // has enough requests.
     if (shabdiz_start == 1 &&
-        (((mApp.getConfig().SEND_CUSTOM_MESSAGE || CLIENT_OP_BROADCAST) && g_clientListenerActive) ||
+        (g_clientListenerActive ||
          TETRABFT_MODE || SIMPLE_IT_MODE))
     {
         if (normalPathEnabled())
@@ -397,48 +397,19 @@ OverlayManagerImpl::prop()
         tickPaperShabdiz();
         return;
     }
-    NodeID selfID = mApp.getConfig().NODE_SEED.getPublicKey();
-    std::string shortID = KeyUtils::toShortString(selfID);
-
-    size_t clientQueueSize = getClientRequestQueueSize();
-
-    CLOG_DEBUG(Overlay,
-               "prop(): self={}, txn_count={}, latestCommittedView={}, "
-               "currentView={}, clientRequestQueue={}",
-               shortID, txn_count, latestCommittedView, currentView,
-               clientQueueSize);
-
-    if (FORGET_IT_MODE && CLIENT_OP_WINDOW)
-    {
-        stageForgetITClientWork();
-        normalProp();
-        return;
-    }
-    if (TETRABFT_MODE || SIMPLE_IT_MODE)
-    {
-        normalProp();
-        return;
-    }
-
-    // Non-leader/custom-disabled nodes do not drive Shabdiz / IT-HS proposals.
-    if (!mApp.getConfig().SEND_CUSTOM_MESSAGE)
-    {
-        txn_count++;
-        return;
-    }
-
     if (normalPathEnabled())
     {
+        stageNormalClientWork();
         normalProp();
         return;
     }
-
     if (PBFT_MODE)
     {
         pbftProp();
         return;
     }
-
+    if (!mApp.getConfig().SEND_CUSTOM_MESSAGE)
+        return;
     shabdizProp();
 }
 
@@ -480,12 +451,6 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
         if (FORGET_IT_MODE)
             handleForgetITMessage(stellarMsg.customMessage(), peer->getPeerID(),
                                   peer->forgetWire, overlayReadyAt);
-        return;
-    }
-    if (type == CUSTOM_EXPERIMENT_WORK)
-    {
-        if (TETRABFT_MODE || SIMPLE_IT_MODE || FORGET_IT_MODE)
-            normalReceiveWork(stellarMsg.customMessage(), peer->getPeerID());
         return;
     }
     bool tetraMessage =

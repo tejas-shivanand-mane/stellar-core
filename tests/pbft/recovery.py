@@ -91,7 +91,8 @@ struct Net
             auto& r = nodes[i];
             auto& cfg = r.overlay.mApp.cfg;
             cfg.NODE_SEED.id = node(i);
-            r.listener = cfg.SEND_CUSTOM_MESSAGE = i == n - 1;
+            r.listener = true;
+            cfg.SEND_CUSTOM_MESSAGE = i == n - 1;
             for (int j = 0; j < n; ++j)
             {
                 cfg.QUORUM_SET.insert(node(j));
@@ -111,6 +112,7 @@ struct Net
     {
         active = i;
         nodes[i].swap();
+        nodes[i].supply();
         f(nodes[i].overlay);
         nodes[i].swap();
         active = -1;
@@ -118,9 +120,14 @@ struct Net
     void
     add(int first, int count)
     {
-        for (int i = first; i < first + count; ++i)
-            nodes[n - 1].queue.push_back(batch(i));
-        invoke(n - 1, [](auto& o) { o.pbftProp(); });
+        for (int node = 0; node < n; ++node)
+        {
+            if (stopped.count(node))
+                continue;
+            for (int i = first; i < first + count; ++i)
+                nodes[node].queue.push_back(batch(i));
+            invoke(node, [](auto& o) { o.pbftProp(); });
+        }
     }
     void
     drain()
@@ -138,6 +145,7 @@ struct Net
             PbftPacket p;
             xdr::xdr_from_opaque(
                 std::vector<char>(cm.data.begin(), cm.data.end()), p);
+            assert(p.kind != 0); // retired client-forwarding packet
             if (p.kind == Commit && suppressCommits)
                 continue;
             if (p.kind == Proposal)
@@ -207,7 +215,7 @@ struct Net
                 }
             }
         for (int s = 1; s <= last; ++s)
-            assert(acked[s] == 1);
+            assert(acked[s] == int(SERVER_BATCH_SIZE));
     }
 };
 int
