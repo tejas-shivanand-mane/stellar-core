@@ -5,11 +5,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
+#include <string_view>
 
 namespace stellar::experiment::blockProfile
 {
 struct ProposalSend;
+
+struct QueueTypeTotal
+{
+    size_t messages = 0;
+    uint64_t bytes = 0;
+};
+using QueueTypes = std::map<std::string_view, QueueTypeTotal>;
 
 class ProposalWriteQueue
 {
@@ -21,21 +30,24 @@ class ProposalWriteQueue
         uint64_t messageIndex, byteOffset;
         size_t messagesAhead;
         uint64_t bytesAhead;
+        QueueTypes typesAhead;
     };
 
     // The transport retains the active write's whole prefix until completion.
-    // Absolute offsets avoid scanning that prefix or inspecting message bodies.
+    // Absolute offsets track totals even as earlier writes complete.
     uint64_t mCompletedMessages = 0, mCompletedBytes = 0, mEnqueuedBytes = 0;
     std::list<Sample> mSamples;
 
   public:
+    template <typename Snapshot>
     void
     enqueue(size_t messagesAhead, size_t bytes,
-            std::shared_ptr<ProposalSend const> const& proposal)
+            std::shared_ptr<ProposalSend const> const& proposal, Snapshot&& snapshot)
     {
         if (proposal)
             mSamples.push_back({proposal, Clock::now(), mCompletedMessages + messagesAhead,
-                                mEnqueuedBytes, messagesAhead, mEnqueuedBytes - mCompletedBytes});
+                                mEnqueuedBytes, messagesAhead, mEnqueuedBytes - mCompletedBytes,
+                                snapshot(messagesAhead)});
         mEnqueuedBytes += bytes;
     }
 
@@ -54,7 +66,8 @@ class ProposalWriteQueue
         {
             auto const& s = mSamples.front();
             report(*s.proposal, s.queued, s.messagesAhead, s.bytesAhead,
-                   s.messageIndex - mCompletedMessages, s.byteOffset - mCompletedBytes);
+                   s.messageIndex - mCompletedMessages, s.byteOffset - mCompletedBytes,
+                   s.typesAhead);
             mSamples.pop_front();
         }
     }

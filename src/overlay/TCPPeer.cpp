@@ -14,6 +14,7 @@
 #include "overlay/OverlayManager.h"
 #include "overlay/OverlayMetrics.h"
 #include "overlay/experiments/BlockProfile.h"
+#include "overlay/experiments/ProposalQueueMessage.h"
 #include "util/GlobalChecks.h"
 #include "util/LogSlowExecution.h"
 #include "util/Logging.h"
@@ -239,7 +240,10 @@ TCPPeer::sendMessage(xdr::msg_ptr&& xdrBytes,
     queue.emplace_back(std::move(msg));
     if (experiment::LOCAL_BLOCK_PROFILE)
         mProposalWriteQueue.enqueue(queue.size() - 1,
-                                    queue.back().mMessage->raw_size(), profile);
+                                    queue.back().mMessage->raw_size(), profile,
+                                    [&](size_t n) {
+                                        return experiment::blockProfile::queuePrefixTypes(queue, n);
+                                    });
 
     if (!mThreadVars.isWriting())
     {
@@ -296,6 +300,18 @@ TCPPeer::shutdown()
     };
 
     maybeExecuteInBackground("TCPPeer: close", socketClose);
+}
+
+static std::string
+formatQueueTypes(experiment::blockProfile::QueueTypes const& types)
+{
+    if (types.empty())
+        return "-";
+    std::string result;
+    for (auto const& [name, total] : types)
+        fmt::format_to(std::back_inserter(result), "{}{}:{}:{}",
+                       result.empty() ? "" : ",", name, total.messages, total.bytes);
+    return result;
 }
 
 void
@@ -410,11 +426,17 @@ TCPPeer::messageSender()
         mProposalWriteQueue.submitted(writeCount, [&](ProposalSend const& p,
                                                       Clock::time_point queued, size_t ahead,
                                                       uint64_t bytesAhead, uint64_t writeAhead,
-                                                      uint64_t writeBytesAhead) {
-            CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_queued batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 handoff_us={} submitted_us={} queue_ahead_messages={} queue_ahead_bytes={} write_ahead_messages={} write_ahead_bytes={}",
+                                                      uint64_t writeBytesAhead,
+                                                      QueueTypes const& queuedTypes) {
+            auto queueDetail = formatQueueTypes(queuedTypes);
+            // Earlier writes may have completed since this proposal was enqueued.
+            auto writeDetail = writeAhead == ahead ? queueDetail :
+                formatQueueTypes(queuePrefixTypes(mThreadVars.getWriteQueue(), writeAhead));
+            CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_queued batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 handoff_us={} submitted_us={} queue_ahead_messages={} queue_ahead_bytes={} write_ahead_messages={} write_ahead_bytes={} queue_ahead_types={} write_ahead_types={}",
                       binToHex(p.batch), p.view, micros(queued),
                       mAppConnector.getConfig().toStrKey(p.recipient, true), micros(p.handoff),
-                      micros(submitted), ahead, bytesAhead, writeAhead, writeBytesAhead);
+                      micros(submitted), ahead, bytesAhead, writeAhead, writeBytesAhead,
+                      queueDetail, writeDetail);
         });
     }
 }
