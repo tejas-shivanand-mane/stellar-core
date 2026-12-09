@@ -98,7 +98,7 @@ class OverlayManager
 
 
     virtual void recvCustomMessage(StellarMessage const& msg, Peer::pointer peer,
-                                   std::chrono::steady_clock::time_point overlayReadyAt = {}) = 0;
+                                   experiment::blockProfile::ProposalReceiveTiming const& timing = {}) = 0;
 
     // Process incoming transaction, pass it down to the transaction queue
     virtual void recvTransaction(TransactionFrameBasePtr transaction,

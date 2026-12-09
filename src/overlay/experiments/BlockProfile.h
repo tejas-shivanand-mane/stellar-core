@@ -3,9 +3,10 @@
 #pragma once
 
 #include "crypto/Hex.h"
-#include "overlay/experiments/IngressCallbackProfile.h"
 #include "crypto/SecretKey.h"
 #include "overlay/experiments/ExperimentConfig.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
+#include "overlay/experiments/ProposalReceiveTiming.h"
 #include "util/Logging.h"
 #include <chrono>
 #include <cstdlib>
@@ -24,7 +25,7 @@ startNodeProfile(bool ingress, std::string const& node)
     bool callbacks = ingress && PROFILE_INGRESS_CALLBACKS;
     if (callbacks)
         ingressProfile::enable();
-    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=5 callbacks={} id={}", callbacks, node);
+    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=6 callbacks={} id={}", callbacks, node);
 }
 
 inline bool
@@ -79,13 +80,13 @@ proposalSend(Hash const& batch, uint64_t view, NodeID const& recipient)
 
 inline void
 proposalSeen(Hash const& batch, uint64_t view, std::string const& sender,
-             Clock::time_point ready, Clock::time_point handler, Clock::time_point seen)
+             ProposalReceiveTiming const& timing, Clock::time_point handler, Clock::time_point seen)
 {
     ingressProfile::WorkScope work("profile_output");
     std::vector<ingressProfile::Span> spans;
     std::ostringstream timeline;
     if (ingressProfile::history &&
-        ingressProfile::history->describe(micros(ready), micros(handler), spans))
+        ingressProfile::history->describe(micros(timing.overlayReady), micros(handler), spans))
     {
         for (auto const& span : spans)
             timeline << span.relation << ',' << span.id << ',' << span.callback << ','
@@ -93,8 +94,12 @@ proposalSeen(Hash const& batch, uint64_t view, std::string const& sender,
     }
     else
         timeline << (ingressProfile::history ? "unavailable" : "off");
-    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_seen batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 overlay_us={} handler_us={} callbacks={}",
-              binToHex(batch), view, micros(seen), sender, micros(ready), micros(handler), timeline.str());
+    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_seen batch={} view={} us={} prev_us=0 peer={} "
+                       "parent_pending=-1 overlay_us={} handler_us={} callbacks={} "
+                       "frame_ready_us={} decoded_us={} hmac_start_us={} hmac_end_us={}",
+              binToHex(batch), view, micros(seen), sender, micros(timing.overlayReady),
+              micros(handler), timeline.str(), micros(timing.frameReady), micros(timing.decoded),
+              micros(timing.hmacStart), micros(timing.hmacEnd));
 }
 
 inline void

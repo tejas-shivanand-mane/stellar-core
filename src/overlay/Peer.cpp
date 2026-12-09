@@ -978,7 +978,8 @@ Peer::shouldAbort(RecursiveLockGuard const& stateGuard) const
 }
 
 bool
-Peer::recvAuthenticatedMessage(AuthenticatedMessage&& msg)
+Peer::recvAuthenticatedMessage(AuthenticatedMessage&& msg,
+                               experiment::blockProfile::ProposalReceiveTiming timing)
 {
     ZoneScoped;
     releaseAssert(!threadIsMain() || !useBackgroundThread());
@@ -992,7 +993,13 @@ Peer::recvAuthenticatedMessage(AuthenticatedMessage&& msg)
     std::string errorMsg;
     if (getState(guard) >= GOT_HELLO && msg.v0().message.type() != ERROR_MSG)
     {
-        if (!mHmac.checkAuthenticatedMessage(msg, errorMsg))
+        bool const profileHmac = timing.decoded != std::chrono::steady_clock::time_point{};
+        if (profileHmac)
+            timing.hmacStart = std::chrono::steady_clock::now();
+        bool const authenticated = mHmac.checkAuthenticatedMessage(msg, errorMsg);
+        if (profileHmac)
+            timing.hmacEnd = std::chrono::steady_clock::now();
+        if (!authenticated)
         {
             if (!threadIsMain())
             {
@@ -1027,7 +1034,10 @@ Peer::recvAuthenticatedMessage(AuthenticatedMessage&& msg)
                        mAppConnector.getConfig().SEND_CUSTOM_MESSAGE &&
                        (kind == CUSTOM_SHABDIZ_PAPER || kind == CUSTOM_FORGET_NATIVE);
         if (trace || profile)
-            msgTracker->overlayReadyAt = std::chrono::steady_clock::now();
+        {
+            timing.overlayReady = std::chrono::steady_clock::now();
+            msgTracker->receiveTiming = timing;
+        }
     }
 
     std::string cat;
@@ -1239,7 +1249,7 @@ Peer::recvRawMessage(std::shared_ptr<CapacityTrackedMessage> msgTracker)
     case CUSTOM_MESSAGE:
     {
         mAppConnector.getOverlayManager().recvCustomMessage(
-            stellarMsg, shared_from_this(), msgTracker->overlayReadyAt);
+            stellarMsg, shared_from_this(), msgTracker->receiveTiming);
         break;
     }
 

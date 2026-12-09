@@ -276,7 +276,7 @@ void
 OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
                                           NodeID const& sender,
                                           ForgetITWire& link,
-                                          blockProfile::Clock::time_point overlayReadyAt)
+                                          blockProfile::ProposalReceiveTiming const& timing)
 {
     auto handler = LOCAL_BLOCK_PROFILE && mApp.getConfig().SEND_CUSTOM_MESSAGE
                        ? blockProfile::Clock::now() : blockProfile::Clock::time_point{};
@@ -346,7 +346,7 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
         auto id = sha256(msg.value.data);
         if (blockProfile::sampled(id))
             blockProfile::proposalSeen(id, seq, mApp.getConfig().toStrKey(sender, true),
-                                       overlayReadyAt, handler, seen);
+                                       timing, handler, seen);
     }
     mForgetProgress->report(sender, cm.vp);
     if (!mNormalLeader)

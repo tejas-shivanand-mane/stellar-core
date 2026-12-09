@@ -792,6 +792,11 @@ TCPPeer::readBodyHandler(asio::error_code const& error,
 bool
 TCPPeer::recvMessage()
 {
+    // Both the buffered and asynchronous read paths have a complete frame here.
+    experiment::blockProfile::ProposalReceiveTiming timing;
+    bool const profile = experiment::LOCAL_BLOCK_PROFILE && getConfig().SEND_CUSTOM_MESSAGE;
+    if (profile)
+        timing.frameReady = experiment::blockProfile::Clock::now();
     experiment::ingressProfile::WorkScope work("tcp_decode_authenticate");
     ZoneScoped;
     releaseAssert(!threadIsMain() || !useBackgroundThread());
@@ -807,7 +812,9 @@ TCPPeer::recvMessage()
         AuthenticatedMessage am;
         xdr::xdr_argpack_archive(g, am);
 
-        valid = Peer::recvAuthenticatedMessage(std::move(am));
+        if (profile)
+            timing.decoded = experiment::blockProfile::Clock::now();
+        valid = Peer::recvAuthenticatedMessage(std::move(am), timing);
     }
     catch (xdr::xdr_runtime_error& e)
     {

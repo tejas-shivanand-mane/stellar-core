@@ -731,7 +731,7 @@ OverlayManagerImpl::tickPaperShabdiz()
 
 void
 OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
-                                      Clock::time_point overlayReadyAt)
+                                      blockProfile::ProposalReceiveTiming const& timing)
 {
     auto handler = (SHABDIZ_TRACE_AFTER_SEC || (LOCAL_BLOCK_PROFILE && mApp.getConfig().SEND_CUSTOM_MESSAGE))
                        ? Clock::now() : Clock::time_point{};
@@ -751,7 +751,7 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
         r.engine->receive(sender, *vote);
         if (r.trace)
             r.trace->record(*r.engine, "receive", static_cast<uint32_t>(vote->kind),
-                            vote->view, vote->value.hash, sender, overlayReadyAt, handler);
+                            vote->view, vote->value.hash, sender, timing.overlayReady, handler);
         pumpPaperShabdiz();
         return;
     }
@@ -794,12 +794,12 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
         auto id = sha256(m.block->data);
         if (blockProfile::sampled(id))
             blockProfile::proposalSeen(id, m.view, mApp.getConfig().toStrKey(sender, true),
-                                       overlayReadyAt, handler, seen);
+                                       timing, handler, seen);
     }
     r.engine->receive(sender, m);
     if (r.trace)
         r.trace->record(*r.engine, "receive", p.kind, p.view, p.blockHash, sender,
-                        overlayReadyAt, handler);
+                        timing.overlayReady, handler);
     if (cm.vp == shabdiz_wire::COMPACT_VERSION)
         peer.supportsShabdizCompactVotes = true;
     pumpPaperShabdiz();

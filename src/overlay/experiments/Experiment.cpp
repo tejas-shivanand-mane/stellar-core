@@ -416,7 +416,7 @@ OverlayManagerImpl::prop()
 void
 OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
                                       Peer::pointer peer,
-                                      std::chrono::steady_clock::time_point overlayReadyAt)
+                                      experiment::blockProfile::ProposalReceiveTiming const& timing)
 {
 
     auto type = stellarMsg.customMessage().msgType;
@@ -431,7 +431,7 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
     if (paperShabdizEnabled())
     {
         if (type == CUSTOM_SHABDIZ_PAPER)
-            receivePaperShabdiz(stellarMsg.customMessage(), *peer, overlayReadyAt);
+            receivePaperShabdiz(stellarMsg.customMessage(), *peer, timing);
         return;
     }
     if (type == CUSTOM_SHABDIZ_PAPER)
@@ -450,7 +450,7 @@ OverlayManagerImpl::recvCustomMessage(StellarMessage const& stellarMsg,
     {
         if (FORGET_IT_MODE)
             handleForgetITMessage(stellarMsg.customMessage(), peer->getPeerID(),
-                                  peer->forgetWire, overlayReadyAt);
+                                  peer->forgetWire, timing);
         return;
     }
     bool tetraMessage =

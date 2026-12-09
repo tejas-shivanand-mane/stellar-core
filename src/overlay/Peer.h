@@ -11,6 +11,7 @@
 #include "medida/timer.h"
 #include "overlay/ForgetITWire.h"
 #include "overlay/Hmac.h"
+#include "overlay/experiments/ProposalReceiveTiming.h"
 #include "overlay/PeerBareAddress.h"
 #include "transactions/TransactionFrameBase.h"
 #include "util/NonCopyable.h"
@@ -248,7 +249,9 @@ class Peer : public std::enable_shared_from_this<Peer>,
         return mState;
     }
 
-    bool recvAuthenticatedMessage(AuthenticatedMessage&& msg);
+    bool recvAuthenticatedMessage(
+        AuthenticatedMessage&& msg,
+        experiment::blockProfile::ProposalReceiveTiming timing = {});
     // These exist mostly to be overridden in TCPPeer and callable via
     // shared_ptr<Peer> as a captured shared_from_this().
     virtual void connectHandler(asio::error_code const& ec);
@@ -549,8 +552,7 @@ class CapacityTrackedMessage : private NonMovableOrCopyable
     std::unordered_map<Hash, TransactionFrameBasePtr> mTxsMap;
 
   public:
-    // Set after authentication/capacity tracking, before main-thread dispatch.
-    std::chrono::steady_clock::time_point overlayReadyAt{};
+    experiment::blockProfile::ProposalReceiveTiming receiveTiming;
     CapacityTrackedMessage(std::weak_ptr<Peer> peer, StellarMessage const& msg);
     StellarMessage const& getMessage() const;
     ~CapacityTrackedMessage();

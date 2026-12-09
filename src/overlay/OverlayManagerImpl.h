@@ -112,7 +112,7 @@ class OverlayManagerImpl : public OverlayManager
     void tickPaperShabdiz();
     void pumpPaperShabdiz();
     void receivePaperShabdiz(CustomMessage const& msg, Peer& peer,
-                            std::chrono::steady_clock::time_point overlayReadyAt);
+                            experiment::blockProfile::ProposalReceiveTiming const& timing);
     std::shared_ptr<ShabdizRuntime> mPaperShabdiz;
     std::unique_ptr<VirtualTimer> mPaperShabdizTimer;
     void initializeNormalPath();
@@ -137,7 +137,7 @@ class OverlayManagerImpl : public OverlayManager
     uint64_t mForgetTimedVote = 0;
     void handleForgetITMessage(CustomMessage const& cm, NodeID const& sender,
                                ForgetITWire& link,
-                               std::chrono::steady_clock::time_point overlayReadyAt);
+                               experiment::blockProfile::ProposalReceiveTiming const& timing);
     void setForgetITIngress(NodeID const& ingress);
     void startForgetIT(uint64_t seq, std::string const& data);
     void sendForgetIT(uint64_t seq,
@@ -236,7 +236,7 @@ class OverlayManagerImpl : public OverlayManager
 
     void recvCustomMessage(StellarMessage const& stellarMsg,
                            std::shared_ptr<Peer> peer,
-                           std::chrono::steady_clock::time_point overlayReadyAt = {}) override;
+                           experiment::blockProfile::ProposalReceiveTiming const& timing = {}) override;
 
     void recvTransaction(TransactionFrameBasePtr transaction,
                          Peer::pointer peer, Hash const& index) override;
