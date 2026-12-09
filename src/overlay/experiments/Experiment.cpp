@@ -394,7 +394,7 @@ OverlayManagerImpl::prop()
 {
     if (paperShabdizEnabled())
     {
-        tickPaperShabdiz();
+        onPaperShabdizBatchReady();
         return;
     }
     if (normalPathEnabled())

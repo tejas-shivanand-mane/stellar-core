@@ -203,6 +203,7 @@ struct ShabdizRuntime
     Hash applied{};
     int64_t profilePreviousExecutionUs = 0;
     bool started = false, timerArmed = false, forced = false, pumping = false;
+    bool clientBatchRequested = false;
     uint64_t generation = 0, loggedEpoch = 0;
     uint64_t timingView = 0, timingPrepared = 0;
     Clock::time_point eligibleAt{};
@@ -277,6 +278,15 @@ struct ShabdizRuntime
             trace->record(*engine, "batch_built", TRACE_CLIENT_BATCH, 0, id, self, {}, {}, filledAt);
         return true;
     }
+    bool
+    stageReadyClientBatches()
+    {
+        ingressProfile::WorkScope work("client_batch");
+        bool staged = false;
+        while (g_clientListenerActive && stageClientBatch(false))
+            staged = true;
+        return staged;
+    }
     decltype(work)::const_iterator
     nextWork(Hash parent) const
     {
@@ -316,7 +326,10 @@ struct ShabdizRuntime
         // stopping as soon as one is usable on the selected parent.
         while (it == work.end() && g_clientListenerActive && stageClientBatch(true))
             it = nextWork(parent);
-        if (it == work.end())
+        // Fast and slow proposals both request data here. A successful
+        // on-demand take also satisfies a request before its callback runs.
+        clientBatchRequested = it == work.end();
+        if (clientBatchRequested)
             return {};
         if (trace)
             trace->record(*engine, "select", TRACE_CLIENT_BATCH, engine->view(), it->first, self);
@@ -601,6 +614,21 @@ OverlayManagerImpl::pumpPaperShabdiz()
 }
 
 void
+OverlayManagerImpl::onPaperShabdizBatchReady()
+{
+    if (mShuttingDown || !mPaperShabdiz || !mPaperShabdiz->started)
+        return;
+    auto& r = *mPaperShabdiz;
+    if (!r.stageReadyClientBatches() || !r.clientBatchRequested)
+        return;
+
+    // Clear before driving so a request for a different parent can rearm it.
+    r.clientBatchRequested = false;
+    r.engine->workAvailable();
+    pumpPaperShabdiz();
+}
+
+void
 OverlayManagerImpl::tickPaperShabdiz()
 {
     ingressProfile::WorkScope work("protocol_tick");
@@ -649,10 +677,7 @@ OverlayManagerImpl::tickPaperShabdiz()
                   "Shabdiz started; fixed quorum connected, fast_path_only={}",
                   SHABDIZ_FAST_PATH_ONLY);
     }
-    while (g_clientListenerActive && r.stageClientBatch(false))
-    {
-        // Pre-stage available groups even before this replica becomes leader.
-    }
+    r.stageReadyClientBatches();
     if (!COLLECTION_START_VIEW && !SHABDIZ_FAST_PATH_ONLY && !r.forced &&
         Clock::now() - nodeStartedAt >= std::chrono::seconds(FORCE_COLLECT_AFTER_SEC))
     {

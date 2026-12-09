@@ -109,6 +109,7 @@ class OverlayManagerImpl : public OverlayManager
     void handleShabdizMessage(StellarMessage const& msg, Peer::pointer peer);
     bool paperShabdizEnabled() const;
     void initializePaperShabdiz();
+    void onPaperShabdizBatchReady();
     void tickPaperShabdiz();
     void pumpPaperShabdiz();
     void receivePaperShabdiz(CustomMessage const& msg, Peer& peer,
