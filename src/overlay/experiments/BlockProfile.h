@@ -3,6 +3,7 @@
 #pragma once
 
 #include "crypto/Hex.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
 #include "crypto/SecretKey.h"
 #include "overlay/experiments/ExperimentConfig.h"
 #include "util/Logging.h"
@@ -10,11 +11,21 @@
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 
 namespace stellar::experiment::blockProfile
 {
 using Clock = std::chrono::steady_clock;
+
+inline void
+startNodeProfile(bool ingress, std::string const& node)
+{
+    bool callbacks = ingress && PROFILE_INGRESS_CALLBACKS;
+    if (callbacks)
+        ingressProfile::enable();
+    CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=3 callbacks={} id={}", callbacks, node);
+}
 
 inline bool
 sampled(Hash const& batch)
@@ -34,6 +45,7 @@ record(char const* stage, Hash const& batch, uint64_t view = 0,
        Clock::time_point at = Clock::now(), int64_t previousUs = 0,
        std::string const& peer = "-", int parentPending = -1)
 {
+    ingressProfile::WorkScope work("profile_output");
     CLOG_INFO(Overlay, "[BLOCK PROFILE] stage={} batch={} view={} us={} prev_us={} peer={} parent_pending={}",
               stage, binToHex(batch), view, micros(at), previousUs, peer, parentPending);
 }
@@ -69,8 +81,20 @@ inline void
 proposalSeen(Hash const& batch, uint64_t view, std::string const& sender,
              Clock::time_point ready, Clock::time_point handler, Clock::time_point seen)
 {
-    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_seen batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 overlay_us={} handler_us={}",
-              binToHex(batch), view, micros(seen), sender, micros(ready), micros(handler));
+    ingressProfile::WorkScope work("profile_output");
+    std::vector<ingressProfile::Span> spans;
+    std::ostringstream timeline;
+    if (ingressProfile::history &&
+        ingressProfile::history->describe(micros(ready), micros(handler), spans))
+    {
+        for (auto const& span : spans)
+            timeline << span.relation << ',' << span.id << ',' << span.callback << ','
+                     << span.work << ',' << span.us << '|';
+    }
+    else
+        timeline << (ingressProfile::history ? "unavailable" : "off");
+    CLOG_INFO(Overlay, "[BLOCK PROFILE] stage=proposal_seen batch={} view={} us={} prev_us=0 peer={} parent_pending=-1 overlay_us={} handler_us={} callbacks={}",
+              binToHex(batch), view, micros(seen), sender, micros(ready), micros(handler), timeline.str());
 }
 
 // Update the preceding execution time for every block, including unsampled ones.

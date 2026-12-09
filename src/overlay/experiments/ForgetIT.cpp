@@ -183,6 +183,7 @@ OverlayManagerImpl::stageForgetITClientWork()
 void
 OverlayManagerImpl::sendForgetIT(uint64_t seq, Forget::Message const& msg)
 {
+    ingressProfile::WorkScope work("send_consensus");
     std::array<std::shared_ptr<StellarMessage>, 4> packets{};
     std::shared_ptr<std::string const> advertised;
     std::optional<Hash> profileBatch;
@@ -318,6 +319,7 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
 {
     auto handler = LOCAL_BLOCK_PROFILE && mApp.getConfig().SEND_CUSTOM_MESSAGE
                        ? blockProfile::Clock::now() : blockProfile::Clock::time_point{};
+    ingressProfile::identify("forget_other");
     auto seq = cm.view;
     if (!mNormalMembers.count(sender))
         return;
@@ -325,6 +327,7 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
     // Instance zero carries only progress when no native packet is pending.
     if (!seq)
     {
+        ingressProfile::identify("forget_progress");
         if (cm.data.empty())
             mForgetProgress->report(sender, cm.vp);
         return;
@@ -340,6 +343,13 @@ OverlayManagerImpl::handleForgetITMessage(CustomMessage const& cm,
             known == mNormalSlots.end() ? nullptr : known->second.forget.get();
         if (!decodeForgetPacket(packet, seq, link, instance, msg))
             return;
+        if (ingressProfile::history)
+        {
+            if (msg.kind == Forget::Vote1 || msg.kind == Forget::Vote2)
+                ingressProfile::identify(msg.kind == Forget::Vote1 ? "prepare_vote" : "commit_vote");
+            else if (msg.kind == Forget::Prepare)
+                ingressProfile::identify("receive_proposal");
+        }
         // Synchronize the link dictionary before the application lookahead
         // filter. Delayed old instances cannot replace its newer binding.
         if (advertisesValue(msg) && msg.guard.data.empty() &&
@@ -444,6 +454,7 @@ OverlayManagerImpl::advanceForgetIT(uint64_t seq)
 void
 OverlayManagerImpl::tickForgetIT()
 {
+    ingressProfile::WorkScope work("protocol_tick");
     // Message handlers drive the healthy path without waiting for this tick.
     // The timer advances views only under Algorithm 1's timeout/echo rules.
     // An individually decided replica can still be needed by a lagging peer.

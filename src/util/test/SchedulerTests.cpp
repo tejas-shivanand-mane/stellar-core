@@ -4,6 +4,7 @@
 
 #include "util/Scheduler.h"
 
+#include "overlay/experiments/IngressCallbackProfile.h"
 #include "test/Catch2.h"
 #include "util/Logging.h"
 #include "util/Timer.h"
@@ -124,4 +125,40 @@ TEST_CASE("scheduler load shedding -- overload", "[scheduler]")
     auto tot = sched.stats().mActionsDequeued +
                sched.stats().mActionsDroppedDueToOverload;
     CHECK(sched.stats().mActionsEnqueued == tot);
+}
+
+TEST_CASE("ingress proposal wait clips nested work to the sampled interval",
+          "[scheduler][overlay]")
+{
+    using namespace experiment::ingressProfile;
+    History h(100);
+    h.begin("MISC", 105);
+    h.identify("prepare_vote");
+    auto vote = h.state;
+    h.change({vote.callback, "client_ack"}, 112);
+    h.change(vote, 120);
+    h.change({}, 125);
+    h.begin("batch", 130);
+    h.change({}, 135);
+    h.begin("MISC", 140);
+    h.identify("receive_proposal");
+
+    std::vector<Span> spans;
+    REQUIRE(h.describe(115, 145, spans));
+    REQUIRE(spans.size() == 6);
+    CHECK(std::string(spans[0].callback) == "prepare_vote");
+    CHECK(std::string(spans[0].work) == "client_ack");
+    CHECK(std::string(spans[0].relation) == "at_ready");
+    CHECK(std::string(spans[1].work) == "body");
+    CHECK(std::string(spans[2].relation) == "unattributed");
+    CHECK(std::string(spans[3].relation) == "ahead");
+    CHECK(std::string(spans[5].relation) == "own_dispatch");
+    for (auto const& span : spans)
+        CHECK(span.us == 5);
+
+    // A long stall can predate the oldest retained transition.
+    for (int i = 0; i < 6000; ++i)
+        h.begin("MISC", 150 + i);
+    spans.clear();
+    CHECK_FALSE(h.describe(115, 6100, spans));
 }

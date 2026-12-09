@@ -3,6 +3,7 @@
 // of this distribution or at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "overlay/TCPPeer.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
 #include "crypto/CryptoError.h"
 #include "database/Database.h"
 #include "main/Application.h"
@@ -355,6 +356,7 @@ TCPPeer::messageSender()
         [self, expected_length](asio::error_code const& ec,
                                 std::size_t length) {
             releaseAssert(!threadIsMain() || !self->useBackgroundThread());
+            experiment::ingressProfile::ActionScope callback("tcp_write_complete");
             if (expected_length != length)
             {
                 self->drop("error during async_write",
@@ -653,6 +655,7 @@ TCPPeer::startRead()
         asio::async_read(*(mSocket.get()),
                          asio::buffer(mThreadVars.getIncomingHeader()),
                          [self](asio::error_code ec, std::size_t length) {
+                             experiment::ingressProfile::ActionScope callback("tcp_read_header");
                              self->readHeaderHandler(ec, length);
                          });
     }
@@ -728,6 +731,7 @@ TCPPeer::readHeaderHandler(asio::error_code const& error,
                 *mSocket.get(), asio::buffer(mThreadVars.getIncomingBody()),
                 [self, expected_length](asio::error_code ec,
                                         std::size_t length) {
+                    experiment::ingressProfile::ActionScope callback("tcp_read_body");
                     self->readBodyHandler(ec, length, expected_length);
                 });
         }
@@ -774,6 +778,7 @@ TCPPeer::readBodyHandler(asio::error_code const& error,
 bool
 TCPPeer::recvMessage()
 {
+    experiment::ingressProfile::WorkScope work("tcp_decode_authenticate");
     ZoneScoped;
     releaseAssert(!threadIsMain() || !useBackgroundThread());
     releaseAssert(canRead());

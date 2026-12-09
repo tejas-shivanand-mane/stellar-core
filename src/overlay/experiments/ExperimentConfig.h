@@ -279,6 +279,8 @@ inline const std::string CLIENT_OP_DELIVERY = [] {
 inline const bool CLIENT_OP_WINDOW = CLIENT_OP_DELIVERY != "off";
 inline const bool LOCAL_BLOCK_PROFILE = detail::boolean(
     "STELLAR_EXPERIMENT_LOCAL_BLOCK_PROFILE", false);
+inline const bool PROFILE_INGRESS_CALLBACKS = LOCAL_BLOCK_PROFILE && detail::boolean(
+    "STELLAR_EXPERIMENT_PROFILE_CALLBACKS", false);
 inline const bool CLIENT_OP_BROADCAST = CLIENT_OP_DELIVERY == "all";
 // Delay from the first application commit to a five-second diagnostic capture.
 inline const int SHABDIZ_TRACE_AFTER_SEC = static_cast<int>(detail::number(

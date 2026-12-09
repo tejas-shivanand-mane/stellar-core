@@ -3,6 +3,7 @@
 // of this distribution or at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "overlay/Peer.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
 
 #include "BanManager.h"
 #include "crypto/BLAKE2.h"
@@ -1119,6 +1120,7 @@ Peer::recvMessage(std::shared_ptr<CapacityTrackedMessage> msgTracker)
     ZoneScoped;
     releaseAssert(threadIsMain());
 
+    experiment::ingressProfile::identify("peer_receive");
     auto const& stellarMsg = msgTracker->getMessage();
 
     // No need to hold the lock for the whole duration of the function, just

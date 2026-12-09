@@ -3,6 +3,7 @@
 // of this distribution or at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "util/Timer.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
 #include "main/Application.h"
 #include "util/GlobalChecks.h"
 #include "util/Logging.h"
@@ -568,6 +569,7 @@ VirtualClockEvent::trigger()
     if (!mTriggered)
     {
         mTriggered = true;
+        experiment::ingressProfile::ActionScope callback("timer");
         mCallback(asio::error_code());
         mCallback = nullptr;
     }

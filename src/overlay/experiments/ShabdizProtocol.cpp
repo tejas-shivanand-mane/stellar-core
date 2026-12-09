@@ -339,7 +339,7 @@ OverlayManagerImpl::initializePaperShabdiz()
     if (r->members.size() < 4 || r->members.size() > 256)
         throw std::invalid_argument("Shabdiz requires 4..256 fixed members");
     if (LOCAL_BLOCK_PROFILE)
-        CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=2 id={}", cfg.toStrKey(r->self, true));
+        blockProfile::startNodeProfile(cfg.SEND_CUSTOM_MESSAGE, cfg.toStrKey(r->self, true));
     if (SHABDIZ_TRACE_AFTER_SEC)
         r->trace = std::make_unique<ShabdizTrace>();
     auto raw = r.get();
@@ -412,6 +412,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
             break;
         for (auto const& b : executed)
         {
+            ingressProfile::WorkScope work("execute_block");
             if (PaperShabdiz::isLeaderPoolBlock(b.data))
             {
                 r.applied = b.hash;
@@ -505,6 +506,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
         peers = getAuthenticatedPeers();
     for (auto const& out : outgoing)
     {
+        ingressProfile::WorkScope work("send_consensus");
         r.fastProposals += out.message.kind == PaperShabdiz::Kind::FastProposal;
         r.slowProposals += out.message.kind == PaperShabdiz::Kind::SlowProposal;
         r.collects += out.message.kind == PaperShabdiz::Kind::Collect;
@@ -616,6 +618,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
     // The leader's paper proposal supplies the batch to all other replicas.
     if (forwardWork)
     {
+        ingressProfile::WorkScope work("select_or_forward_work");
         r.newWork = false;
         r.forwardedFastParent = parent;
         r.lastVotedParent = votedParent;
@@ -626,6 +629,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
             auto& sent = r.forwardedTo[id];
             if (!retry && sent.count(peer->first))
                 return;
+            ingressProfile::WorkScope work("forward_client_work");
             ShabdizPacket p{};
             p.wireVersion = WIRE_VERSION;
             p.kind = WORK_BATCH;
@@ -705,6 +709,7 @@ OverlayManagerImpl::pumpPaperShabdiz()
 void
 OverlayManagerImpl::tickPaperShabdiz()
 {
+    ingressProfile::WorkScope work("protocol_tick");
     if (!paperShabdizEnabled() || mShuttingDown)
         return;
     initializePaperShabdiz();
@@ -870,12 +875,14 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
     auto const& sender = peer.getPeerID();
     if (!r.members.count(sender))
         return;
+    ingressProfile::identify("shabdiz_other");
     if (cm.data.size() == shabdiz_wire::TAG_SIZE)
     {
         auto vote = shabdiz_wire::decodeVote(cm, sender);
         if (!vote)
             return;
         peer.supportsShabdizCompactVotes = true;
+        ingressProfile::identify(vote->kind == PaperShabdiz::Kind::Prepare ? "prepare_vote" : "commit_vote");
         r.engine->receive(sender, *vote);
         if (r.trace)
             r.trace->record(*r.engine, "receive", static_cast<uint32_t>(vote->kind),
@@ -898,6 +905,7 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
         return;
     if (p.kind == WORK_BATCH)
     {
+        ingressProfile::identify("receive_client_work");
         if (CLIENT_OP_BROADCAST || !(p.origin == sender) || p.hasBlock || !p.dependencies.empty() ||
             !p.selected.empty() || sha256(p.data) != p.blockHash ||
             !r.batch(p.data, p.blockHash))
@@ -913,6 +921,14 @@ OverlayManagerImpl::receivePaperShabdiz(CustomMessage const& cm, Peer& peer,
             return;
         auto m = decode(p);
         m.epoch = cm.dependencyVp;
+        if (ingressProfile::history)
+        {
+            using Kind = PaperShabdiz::Kind;
+            if (m.kind == Kind::Prepare || m.kind == Kind::Commit)
+                ingressProfile::identify(m.kind == Kind::Prepare ? "prepare_vote" : "commit_vote");
+            else if (m.kind == Kind::FastProposal || m.kind == Kind::SlowProposal)
+                ingressProfile::identify("receive_proposal");
+        }
         bool blockMessage = m.kind == PaperShabdiz::Kind::FastProposal ||
                             m.kind == PaperShabdiz::Kind::SlowProposal ||
                             m.kind == PaperShabdiz::Kind::BlockData;

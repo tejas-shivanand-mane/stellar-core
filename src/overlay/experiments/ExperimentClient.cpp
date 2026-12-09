@@ -6,6 +6,7 @@
 #include "main/Config.h"
 #include "overlay/CustomYCSBWorkload.h"
 #include "overlay/OverlayManagerImpl.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
 #include "overlay/experiments/ExperimentState.h"
 #include "overlay/experiments/ClientOpWindow.h"
 #include "util/GlobalChecks.h"
@@ -244,6 +245,7 @@ namespace experiment
 void
 ackClientBatchesForBlock(uint64_t view, Hash const& blockHash)
 {
+    ingressProfile::WorkScope work("client_ack");
     BlockKey key{view, blockHash};
 
     auto it = g_blockClientAcks.find(key);
@@ -276,6 +278,7 @@ bool
 tryBuildServerBatch(TransactionBatch& batch, std::vector<ClientAck>& clientAcks,
                     std::chrono::steady_clock::time_point* filledAt)
 {
+    ingressProfile::WorkScope work("client_batch");
     std::lock_guard<std::mutex> lock(g_clientRequestMutex);
 
     if (g_clientRequestQueue.size() < SERVER_BATCH_SIZE)

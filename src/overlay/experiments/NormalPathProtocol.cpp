@@ -43,7 +43,7 @@ OverlayManagerImpl::initializeNormalPath()
         if (FORGET_IT_MODE)
         {
             if (LOCAL_BLOCK_PROFILE)
-                CLOG_INFO(Overlay, "[BLOCK PROFILE NODE] version=2 id={}", cfg.toStrKey(cfg.NODE_SEED.getPublicKey(), true));
+                blockProfile::startNodeProfile(cfg.SEND_CUSTOM_MESSAGE, cfg.toStrKey(cfg.NODE_SEED.getPublicKey(), true));
             if (CLIENT_OP_WINDOW)
             {
                 if (currentWorkload != WORKLOAD_W)
@@ -198,6 +198,7 @@ bool
 OverlayManagerImpl::normalSendWork(NodeID const& recipient, uint64_t seq,
                                    std::string const& data, Hash const& digest)
 {
+    ingressProfile::WorkScope work("forward_client_work");
     auto peers = getAuthenticatedPeers();
     auto peer = peers.find(recipient);
     if (peer == peers.end())
@@ -220,6 +221,7 @@ void
 OverlayManagerImpl::normalReceiveWork(CustomMessage const& cm,
                                       NodeID const& sender)
 {
+    ingressProfile::identify("receive_client_work");
     auto seq = cm.view;
     if (CLIENT_OP_BROADCAST || !seq || !mNormalMembers.count(sender))
         return;
@@ -467,6 +469,7 @@ OverlayManagerImpl::normalAdvance(uint64_t seq)
         auto it = mNormalSlots.find(mNormalExecuted + 1);
         if (it == mNormalSlots.end() || !it->second.decided)
             break;
+        ingressProfile::WorkScope work("execute_block");
         auto const& ready = it->second;
         size_t applied = 0;
         if (!(TETRABFT_MODE && ready.data.empty()))

@@ -3,6 +3,7 @@
 // of this distribution or at http://www.apache.org/licenses/LICENSE-2.0
 
 #include "util/Scheduler.h"
+#include "overlay/experiments/IngressCallbackProfile.h"
 #include "lib/util/finally.h"
 #include "util/GlobalChecks.h"
 #include "util/Timer.h"
@@ -156,6 +157,7 @@ class Scheduler::ActionQueue
             mLastService = after;
         });
 
+        experiment::ingressProfile::ActionScope callback(mName);
         action();
     }
 };
