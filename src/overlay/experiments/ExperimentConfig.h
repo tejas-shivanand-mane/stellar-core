@@ -273,6 +273,8 @@ inline const int SHABDIZ_TRACE_AFTER_SEC = static_cast<int>(detail::number(
     "STELLAR_EXPERIMENT_SHABDIZ_TRACE_AFTER_SEC", 0, 0, 86400));
 inline const bool SHABDIZ_FAST_PATH_ONLY = detail::boolean(
     "STELLAR_EXPERIMENT_SHABDIZ_FAST_PATH_ONLY", defaults::SHABDIZ_FAST_PATH_ONLY);
+inline const bool SHABDIZ_PREPARED_PIPELINE = detail::boolean(
+    "STELLAR_EXPERIMENT_SHABDIZ_PREPARED_PIPELINE", true);
 inline const YCSBWorkload currentWorkload = detail::workload();
 
 using defaults::MAX_VIEW_HISTORY;

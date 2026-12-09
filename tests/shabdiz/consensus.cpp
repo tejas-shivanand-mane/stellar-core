@@ -53,9 +53,11 @@ count(std::vector<Engine::Outgoing> const& out, Kind kind)
 struct Fixture
 {
     std::map<std::string, Block> blocks;
+    std::optional<std::string> work;
     Engine e;
     Fixture(int self = 3, bool fastPathOnly = false,
-            Engine::MemoryExperiment mode = Engine::MemoryExperiment::None)
+            Engine::MemoryExperiment mode = Engine::MemoryExperiment::None,
+            bool preparedPipeline = true)
         : e(
               self, {0, 1, 2, 3}, "g",
               [&](auto const& h) -> std::optional<Block> {
@@ -65,8 +67,9 @@ struct Fixture
                   return {};
               },
               [&](Block const& b) { blocks[b.hash] = b; }, digest,
-              [](auto const&) -> std::optional<std::string> { return {}; },
-              [](auto const& s) { return !s.empty(); }, false, fastPathOnly)
+              [this](auto const&) { return work; },
+              [](auto const& s) { return !s.empty(); }, false, fastPathOnly,
+              preparedPipeline)
     {
         if (mode != Engine::MemoryExperiment::None)
             e.setMemoryExperiment(mode, 3, 5, 2);
@@ -160,6 +163,35 @@ fastPipeline()
     f.vote(Kind::Commit, c, {0, 1, 2});
     assert(f.e.takeExecuted().empty());
     assert(f.e.retainedViews() == 2 && f.e.prepareHistorySize() == 1);
+}
+
+void
+fastProposalGate()
+{
+    for (bool pipeline : {false, true})
+    {
+        Fixture f(1, false, Engine::MemoryExperiment::None, pipeline);
+        auto parent = makeBlock(1);
+        f.work = "child";
+        f.e.receive(0, proposal(parent));
+        f.vote(Kind::Prepare, parent, {0, 2});
+        assert(f.e.view() == 2 && f.e.prepared().hash == parent.hash);
+        assert(f.e.committed().view == 0);
+        auto before = f.e.takeOutgoing();
+        assert(count(before, Kind::Commit) == 1);
+        assert(count(before, Kind::Collect) == 0);
+        assert(count(before, Kind::FastProposal) == (pipeline ? 1u : 0u));
+        f.e.workAvailable();
+        assert(f.e.takeOutgoing().empty());
+        f.vote(Kind::Commit, parent, {0, 2});
+        assert(f.e.committed().hash == parent.hash);
+        auto after = f.e.takeOutgoing();
+        assert(count(after, Kind::FastProposal) == (pipeline ? 0u : 1u));
+        auto const& outgoing = pipeline ? before : after;
+        for (auto const& o : outgoing)
+            if (o.message.kind == Kind::FastProposal)
+                assert(o.message.block->parent == parent.hash && o.message.block->data == *f.work);
+    }
 }
 
 void
@@ -821,6 +853,7 @@ main()
     firstVoteCounts();
     fastPathOnlyBoundaries();
     fastPipeline();
+    fastProposalGate();
     pendingIngressParent();
     closeAndPrune();
     memoryWindows();

@@ -370,7 +370,7 @@ OverlayManagerImpl::initializePaperShabdiz()
         [raw](std::string const& data) {
             return raw->batch(data, sha256(data)) != nullptr;
         },
-        NonPrune_MODE, SHABDIZ_FAST_PATH_ONLY);
+        NonPrune_MODE, SHABDIZ_FAST_PATH_ONLY, SHABDIZ_PREPARED_PIPELINE);
     if (SHABDIZ_MEMORY_MODE != "none")
     {
         using Mode = PaperShabdiz::MemoryExperiment;
@@ -382,11 +382,11 @@ OverlayManagerImpl::initializePaperShabdiz()
         r->engine->setCollectionWindow(COLLECTION_START_VIEW, MAX_COLLECT_ATTEMPTS);
     CLOG_INFO(Overlay,
               "[SHABDIZ CONFIG] members={} quorum={} leader=round-robin skip_disconnected={} "
-              "prepared_pipeline=true fast_path_only={} archive=none "
+              "prepared_pipeline={} fast_path_only={} archive=none "
               "archive_format=memory_only archive_batch_blocks=0 "
               "archive_memory_blocks={}",
               r->members.size(), r->engine->quorum(), !SHABDIZ_FAST_PATH_ONLY,
-              SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE);
+              SHABDIZ_PREPARED_PIPELINE, SHABDIZ_FAST_PATH_ONLY, BLOCK_CACHE_SIZE);
     if (cfg.SEND_CUSTOM_MESSAGE)
     {
         // Join a delayed commit's view to its configured validator name.
@@ -526,8 +526,9 @@ OverlayManagerImpl::pumpPaperShabdiz()
             out.message.view % 17 == 0 && r.timingView == out.message.view)
         {
             auto wait = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - r.eligibleAt);
-            CLOG_INFO(Overlay, "[SHABDIZ OP PROPOSAL] view={} block={} unix_us={} eligible_wait_us={}",
-                      out.message.view, binToHex(out.message.value.hash), unixMicros(), wait.count());
+            CLOG_INFO(Overlay, "[SHABDIZ OP PROPOSAL] view={} block={} unix_us={} eligible_wait_us={} parent_pending={}",
+                      out.message.view, binToHex(out.message.value.hash), unixMicros(), wait.count(),
+                      int(r.engine->committed().view < out.message.view - 1));
         }
         std::optional<Hash> profileBatch;
         Clock::time_point proposalAt{};

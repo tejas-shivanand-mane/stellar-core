@@ -149,6 +149,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
     bool mRunning = false, mStarted = false, mReportsDirty = false;
     bool mKeepPrepareHistory = false;
     bool mFastPathOnly = false;
+    bool mPreparedPipeline = true;
     MemoryExperiment mMemoryExperiment = MemoryExperiment::None;
     View mMemoryStart = 0, mMemoryPeriod = 1, mMemoryLength = 0;
     uint64_t mDroppedVotes = 0, mSkippedPrunes = 0;
@@ -760,6 +761,11 @@ template <typename Node, typename Hash> class ShabdizConsensus
                (v <= 1 || mCommitted.view >= v - 2) && !s.forceSlow;
     }
     bool
+    mayExtendPrepared() const
+    {
+        return mPreparedPipeline || mCommitted == mPrepared;
+    }
+    bool
     proposalRules(View v, ViewState& s)
     {
         bool changed = false;
@@ -774,15 +780,18 @@ template <typename Node, typename Hash> class ShabdizConsensus
                 changed = true;
                 emit(message(Kind::Collect, v));
             }
-            else if (auto data = proposalData(mPrepared))
+            else if (mayExtendPrepared())
             {
-                Block b{v, mDigest(v, mPrepared.hash, *data), mPrepared.hash,
-                        *data};
-                auto p = message(Kind::FastProposal, v, Pair{v, b.hash});
-                p.block = b;
-                s.fastProposed = true;
-                changed = true;
-                emit(p);
+                if (auto data = proposalData(mPrepared))
+                {
+                    Block b{v, mDigest(v, mPrepared.hash, *data), mPrepared.hash,
+                            *data};
+                    auto p = message(Kind::FastProposal, v, Pair{v, b.hash});
+                    p.block = b;
+                    s.fastProposed = true;
+                    changed = true;
+                    emit(p);
+                }
             }
         }
         if (mSelf == leader(v) && s.collectSent && !s.slowProposed &&
@@ -982,7 +991,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
                      ReadBlock read, WriteBlock write, Digest digest,
                      TakeData takeData, ValidateData validate,
                      bool keepPrepareHistory = false,
-                     bool fastPathOnly = false)
+                     bool fastPathOnly = false, bool preparedPipeline = true)
         : mSelf(self)
         , mMembers(std::move(members))
         , mGenesis(genesis)
@@ -995,6 +1004,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         , mValidate(std::move(validate))
         , mKeepPrepareHistory(keepPrepareHistory)
         , mFastPathOnly(fastPathOnly)
+        , mPreparedPipeline(preparedPipeline)
     {
         std::sort(mMembers.begin(), mMembers.end());
         if (mMembers.size() < 4 ||
@@ -1040,7 +1050,7 @@ template <typename Node, typename Hash> class ShabdizConsensus
         auto it = mViews.find(mView);
         if (it == mViews.end() || it->second.collectSent || it->second.sendSent ||
             nextEligibleView(mView) != mView ||
-            !fastParentReady(mView, it->second))
+            !fastParentReady(mView, it->second) || !mayExtendPrepared())
             return {};
         return mPrepared.hash;
     }
